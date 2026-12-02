@@ -89,6 +89,60 @@ export interface Expense {
      * "expense" — планового поступления как понятия в системе не существует.
      */
     operationType?: 'expense' | 'income';
+    /**
+     * Ссылка на платёжный документ (счёт) проекта — FinanceData.paymentDocuments[].id.
+     * Необязательная: старые операции и операции без счёта работают как раньше.
+     * Файлы подтверждающих документов у операции со счётом хранятся у самого счёта
+     * (PaymentDocument.receipts), а не у операции.
+     */
+    paymentDocumentId?: string;
+    /**
+     * Заполнено ТОЛЬКО у операций, которые создала/ведёт система по платежу счёта
+     * (PaymentDocumentPayment.id): их сумма = исходная сумма строки счёта × % платежа
+     * и пересчитывается при правке счёта. Операции со ссылкой на счёт, но БЕЗ paymentId —
+     * ручные (внесены через форму расхода/поступления): их сумма фиксирована.
+     */
+    paymentId?: string;
+}
+
+/** Строка платёжного документа — материал проекта и ИСХОДНАЯ сумма по нему (как в счёте). */
+export interface PaymentDocumentLine {
+    id: string;
+    /** ProjectMaterial.id. В одном документе материал встречается не более одного раза. */
+    materialId: string;
+    /** Исходная сумма по счёту, ₽ (с копейками). НДС отдельно не выделяется. */
+    amount: number;
+}
+
+/** Платёж по счёту: предоплата (первый) или доплата — целый % от исходных сумм строк. */
+export interface PaymentDocumentPayment {
+    id: string;
+    /** Дата платежа (ГГГГ-ММ-ДД) — становится датой созданных им операций. */
+    date: string;
+    /** Целый процент от исходной суммы каждой строки, 1–100. */
+    percent: number;
+}
+
+/**
+ * Платёжный документ проекта (счёт, накладная…). Хранится внутри finance проекта —
+ * в том же документе Firestore, что и операции, поэтому правка счёта и пересчёт его
+ * операций сохраняются одной записью (без рассинхрона).
+ */
+export interface PaymentDocument {
+    id: string;
+    /** Уникально в рамках проекта (без учёта регистра и лишних пробелов). */
+    name: string;
+    /** "income" — поступление от заказчика, "expense" — оплата поставщику. Не меняется после создания. */
+    type: 'income' | 'expense';
+    /** Дата документа = дата первого платежа. */
+    date: string;
+    /** Вид расхода (один на весь документ) — только для type "expense". */
+    category?: string;
+    categoryId?: string;
+    lines: PaymentDocumentLine[];
+    payments: PaymentDocumentPayment[];
+    /** Подтверждающие файлы на Google Диске — общие на весь документ. */
+    receipts?: ExpenseReceiptFile[];
 }
 
 export interface DirectoryItem {
@@ -157,6 +211,8 @@ export interface FinanceData {
     contractSum: number;
     managerPercentage: number;
     expenses: Expense[];
+    /** Платёжные документы (счета) проекта. У старых проектов поля нет — трактуется как пустой список. */
+    paymentDocuments?: PaymentDocument[];
 }
 
 export interface Shipment {

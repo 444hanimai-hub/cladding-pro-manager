@@ -19,12 +19,14 @@ import {
 } from '../../lib/financeCalculations';
 import { EXPENSE_CATEGORY_TAX, EXPENSE_CATEGORY_PURCHASE, EXPENSE_CATEGORY_TRANSPORT, EXPENSE_CATEGORY_DESIGNER, EXPENSE_CATEGORY_GC } from '../../lib/plannedExpenses';
 import { OperationType, handleFirestoreError } from '../../lib/firestore-errors';
-import { Project, AppUser, Expense, ExpenseReceiptFile, ProjectMaterial } from '../../types';
+import { Project, AppUser, Expense, ExpenseReceiptFile, ProjectMaterial, PaymentDocument, PaymentDocumentPayment } from '../../types';
 import { DatePicker } from '../ui/DatePicker';
 import CodeProtection from '../CodeProtection';
 import { ensureProjectDocsFolder, findOrCreateSubfolder, formatDateYMD } from '../../lib/googleDriveFolders';
 import { uploadFileToDrive, deleteDriveFile, buildReceiptFileName } from '../../lib/googleDriveFiles';
 import { calcMaterial } from '../../lib/materialFinance';
+import { formatMoney, round2, reconcileDocumentOperations } from '../../lib/paymentDocuments';
+import { PaymentDocumentModal, PaymentModal, PaymentDocumentsView, MaterialOption } from './PaymentDocuments';
 
 const EXPENSES_SUBFOLDER_NAME = 'Расходы';
 
@@ -32,7 +34,8 @@ const EXPENSES_SUBFOLDER_NAME = 'Расходы';
  * (там, где вся строка и так видна целиком, характеристики были бы избыточны). */
 function getMaterialShortLabel(m?: ProjectMaterial): string {
     if (!m) return '';
-    return m.supplierName ? `${m.materialName} · ${m.supplierName}` : m.materialName || '';
+    const name = [m.materialName, m.extraCharacteristics].filter(Boolean).join(', ');
+    return m.supplierName ? `${name} · ${m.supplierName}` : name;
 }
 
 /** Полная склейка "Наименование, Характеристики, Поставщик" — заголовок группы
@@ -43,7 +46,7 @@ function getMaterialShortLabel(m?: ProjectMaterial): string {
 function getMaterialFullLabel(m: ProjectMaterial | undefined, directories: any): string {
     if (!m) return '';
     const catalogMaterial = (directories?.materials || []).find((dm: any) => dm.id === m.materialId);
-    return [m.materialName, catalogMaterial?.characteristics, (m as any).supplierName].filter(Boolean).join(', ');
+    return [m.materialName, catalogMaterial?.characteristics, m.extraCharacteristics, (m as any).supplierName].filter(Boolean).join(', ');
 }
 
 function formatExpenseDate(dateStr: string): string {
@@ -51,6 +54,17 @@ function formatExpenseDate(dateStr: string): string {
     const d = new Date(dateStr);
     if (isNaN(d.getTime())) return '—';
     return d.toLocaleDateString('ru-RU', { day: '2-digit', month: '2-digit', year: 'numeric' });
+}
+
+/** Firestore не принимает undefined — убираем такие поля у документов перед записью. */
+function stripUndefinedDeep<T>(value: T): T {
+    if (Array.isArray(value)) return value.map(stripUndefinedDeep) as any;
+    if (value && typeof value === 'object') {
+        const out: any = {};
+        Object.entries(value as any).forEach(([k, v]) => { if (v !== undefined) out[k] = stripUndefinedDeep(v); });
+        return out;
+    }
+    return value;
 }
 
 function FinanceTab({
@@ -78,6 +92,11 @@ function FinanceTab({
     // (только дата/сумма/комментарий/документы). null — обе закрыты.
     const [modalMode, setModalMode] = useState<'expense' | 'income' | null>(null);
     const [editingExpenseId, setEditingExpenseId] = useState<string | null>(null);
+    // Вид вкладки: операции (как раньше, по материалам) или платёжные документы (счета).
+    const [viewMode, setViewMode] = useState<'operations' | 'documents'>('operations');
+    const [selectedDocId, setSelectedDocId] = useState<string | null>(null);
+    const [docModal, setDocModal] = useState<{ editingId: string | null; defaultType?: 'income' | 'expense' } | null>(null);
+    const [paymentModal, setPaymentModal] = useState<{ docId: string; paymentId: string | null } | null>(null);
 
     if (needsCodeGate) {
         return (
@@ -129,9 +148,95 @@ function FinanceTab({
                 });
             }
 
+            if (newFinance.paymentDocuments) {
+                newFinance.paymentDocuments = stripUndefinedDeep(newFinance.paymentDocuments);
+            }
+
             await updateDoc(doc(db, 'projects', Object.is(project, null) ? '' : project.id), { finance: newFinance, updatedAt: serverTimestamp() });
         } catch (error) {
             handleFirestoreError(error, OperationType.WRITE, `projects/${Object.is(project, null) ? '' : project.id}`);
+        }
+    };
+
+    // ── Платёжные документы ──
+    const documents: PaymentDocument[] = f.paymentDocuments || [];
+    const materialOptions: MaterialOption[] = materials.map(m => ({
+        id: m.id,
+        label: getMaterialFullLabel(m, directories) || m.materialName || 'Материал',
+    }));
+    const labelOf = (materialId?: string) => materialOptions.find(m => m.id === materialId)?.label || 'Материал удалён из проекта';
+
+    /** Клик/удаление операции, созданной платежом: показываем счёт, где её можно изменить. */
+    const openDocumentForOperation = (op: Expense) => {
+        const d = documents.find(x => x.id === op.paymentDocumentId);
+        setViewMode('documents');
+        setSelectedDocId(d ? d.id : null);
+        alert(d
+            ? `Эта операция создана платежом по счёту «${d.name}». Изменить или удалить платёж можно в виде «По документам» — справа в панели счёта.`
+            : 'Эта операция создана платежом по счёту. Изменить её можно в виде «По документам».');
+    };
+
+    const handleSaveDocument = async (newDoc: PaymentDocument) => {
+        try {
+            const exists = documents.some(d => d.id === newDoc.id);
+            const nextDocs = exists ? documents.map(d => (d.id === newDoc.id ? newDoc : d)) : [...documents, newDoc];
+            const result = reconcileDocumentOperations(newDoc, expenses, labelOf);
+            await updateFinance({ paymentDocuments: nextDocs, expenses: result.expenses });
+            setDocModal(null);
+            setViewMode('documents');
+            setSelectedDocId(newDoc.id);
+        } catch (error) {
+            console.error(error);
+        }
+    };
+
+    const handleSavePayment = async (docId: string, payment: PaymentDocumentPayment) => {
+        const target = documents.find(d => d.id === docId);
+        if (!target) return;
+        try {
+            const isExisting = target.payments.some(p => p.id === payment.id);
+            const payments = isExisting ? target.payments.map(p => (p.id === payment.id ? payment : p)) : [...target.payments, payment];
+            // Дата документа = дата первого платежа.
+            const updatedDoc: PaymentDocument = { ...target, payments, date: payments[0]?.date || target.date };
+            const result = reconcileDocumentOperations(updatedDoc, expenses, labelOf);
+            await updateFinance({ paymentDocuments: documents.map(d => (d.id === docId ? updatedDoc : d)), expenses: result.expenses });
+            setPaymentModal(null);
+        } catch (error) {
+            console.error(error);
+        }
+    };
+
+    const handleDeletePayment = async (docId: string, paymentId: string) => {
+        const target = documents.find(d => d.id === docId);
+        const payment = target?.payments.find(p => p.id === paymentId);
+        if (!target || !payment) return;
+        if (!window.confirm(`Удалить платёж (${payment.percent} %) по счёту «${target.name}»? Соответствующие финансовые операции тоже будут удалены.`)) return;
+        try {
+            const payments = target.payments.filter(p => p.id !== paymentId);
+            const updatedDoc: PaymentDocument = { ...target, payments, date: payments[0]?.date || target.date };
+            const result = reconcileDocumentOperations(updatedDoc, expenses, labelOf);
+            await updateFinance({ paymentDocuments: documents.map(d => (d.id === docId ? updatedDoc : d)), expenses: result.expenses });
+        } catch (error) {
+            console.error(error);
+        }
+    };
+
+    const handleDeleteDocument = async (docId: string) => {
+        const target = documents.find(d => d.id === docId);
+        if (!target) return;
+        const opsCount = expenses.filter(e => e.paymentDocumentId === docId).length;
+        const warning = opsCount > 0
+            ? `Удалить платёжный документ «${target.name}»? Вместе с ним будут удалены связанные финансовые операции (${opsCount}). Это действие нельзя отменить. Файлы на Google Диске останутся.`
+            : `Удалить платёжный документ «${target.name}»? Это действие нельзя отменить. Файлы на Google Диске останутся.`;
+        if (!window.confirm(warning)) return;
+        try {
+            await updateFinance({
+                paymentDocuments: documents.filter(d => d.id !== docId),
+                expenses: expenses.filter(e => e.paymentDocumentId !== docId),
+            });
+            setSelectedDocId(null);
+        } catch (error) {
+            console.error(error);
         }
     };
 
@@ -150,19 +255,37 @@ function FinanceTab({
     const handleOpenEditRow = (expenseId: string) => {
         const target = expenses.find(e => e.id === expenseId);
         if (!target) return;
+        // Операции, созданные платежом по счёту, правятся только через сам счёт.
+        if (target.paymentId) {
+            openDocumentForOperation(target);
+            return;
+        }
         setEditingExpenseId(expenseId);
         setModalMode(target.operationType === 'income' ? 'income' : 'expense');
     };
 
     const handleSaveExpense = async (expenseData: Expense) => {
         try {
+            // Если операция привязана к счёту — файлы подтверждения живут на счёте,
+            // поэтому файлы операции переносим в документ (на Google Диске ничего не меняется).
+            let nextDocuments: PaymentDocument[] | undefined;
+            let toSave: Expense = expenseData;
+            if (expenseData.paymentDocumentId && expenseData.receipts && expenseData.receipts.length > 0) {
+                const movedReceipts = expenseData.receipts;
+                nextDocuments = documents.map(d => {
+                    if (d.id !== expenseData.paymentDocumentId) return d;
+                    const known = new Set((d.receipts || []).map(r => r.driveFileId));
+                    return { ...d, receipts: [...(d.receipts || []), ...movedReceipts.filter(r => !known.has(r.driveFileId))] };
+                });
+                toSave = { ...expenseData, receipts: undefined };
+            }
             let updatedExpenses;
             if (editingExpenseId) {
-                updatedExpenses = expenses.map(e => e.id === editingExpenseId ? expenseData : e);
+                updatedExpenses = expenses.map(e => e.id === editingExpenseId ? toSave : e);
             } else {
-                updatedExpenses = [...expenses, expenseData];
+                updatedExpenses = [...expenses, toSave];
             }
-            await updateFinance({ expenses: updatedExpenses });
+            await updateFinance(nextDocuments ? { expenses: updatedExpenses, paymentDocuments: nextDocuments } : { expenses: updatedExpenses });
             setModalMode(null);
             setEditingExpenseId(null);
         } catch (error) {
@@ -172,6 +295,11 @@ function FinanceTab({
 
     const removeExpense = async (id: string) => {
         if (!canEdit) return;
+        const target = expenses.find(e => e.id === id);
+        if (target?.paymentId) {
+            openDocumentForOperation(target);
+            return;
+        }
         try {
             const updatedExpenses = expenses.filter(e => e.id !== id);
             await updateFinance({ expenses: updatedExpenses });
@@ -324,7 +452,8 @@ function FinanceTab({
         }
         if (categoryFilter !== null && rowCategoryLabel(expense) !== categoryFilter) return false;
         if (docsFilter !== null) {
-            const hasDocs = !!(expense.receipts && expense.receipts.length > 0);
+            const ownDoc = documents.find(d => d.id === expense.paymentDocumentId);
+            const hasDocs = !!((expense.receipts && expense.receipts.length > 0) || (ownDoc?.receipts && ownDoc.receipts.length > 0));
             if (docsFilter === DOCS_FILTER_YES && !hasDocs) return false;
             if (docsFilter === DOCS_FILTER_NO && hasDocs) return false;
         }
@@ -338,6 +467,42 @@ function FinanceTab({
     const hasAnyVisibleRows = filteredMaterialGroups.some(g => g.rows.length > 0) || filteredLeftoverRows.length > 0;
 
     const editingExpense = editingExpenseId ? expenses.find(e => e.id === editingExpenseId) || null : null;
+
+    const viewSwitch = (
+        <div className="inline-flex rounded-lg border border-[#DED8CC] bg-white p-0.5">
+            {([['operations', 'По материалам'], ['documents', 'По документам']] as const).map(([mode, label]) => (
+                <button
+                    key={mode}
+                    type="button"
+                    onClick={() => setViewMode(mode)}
+                    className={cn(
+                        'h-6 rounded-md px-2.5 text-[11px] font-medium transition-colors',
+                        viewMode === mode ? 'bg-[#302A1C] text-white' : 'text-[#6B6555] hover:bg-[#EFE7D7]'
+                    )}
+                >
+                    {label}
+                </button>
+            ))}
+        </div>
+    );
+
+    const documentButton = (
+        <button
+            type="button"
+            onClick={() => setDocModal({ editingId: null })}
+            title="Добавить платёжный документ (счёт, накладную)"
+            className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border border-[#DED8CC] bg-white px-3 text-[11px] font-medium text-[#302A1C] transition-colors hover:bg-[#F3EDE0]"
+        >
+            Платёжный документ
+        </button>
+    );
+
+    // Операции для вида «по документам» — без плановых, это факт.
+    const docModalEditing = docModal?.editingId ? documents.find(d => d.id === docModal.editingId) || null : null;
+    const paymentModalDoc = paymentModal ? documents.find(d => d.id === paymentModal.docId) || null : null;
+    const paymentModalEditing = paymentModalDoc && paymentModal?.paymentId
+        ? paymentModalDoc.payments.find(p => p.id === paymentModal.paymentId) || null
+        : null;
 
     return (
         <motion.div
@@ -379,169 +544,194 @@ function FinanceTab({
                 <PlanFactCard label="РЕНТАБЕЛЬНОСТЬ" plannedValue={marginPlanned} actualValue={marginActual} colorCategory="profit" isPercentage badgeMode="diffPP" />
             </div>
 
-            {/* Расходы + диаграмма */}
-            <div className="grid grid-cols-1 gap-4 xl:grid-cols-5 items-start">
-                <div className="xl:col-span-3 overflow-hidden rounded-[18px] border border-[#DED8CC] bg-[#F8F3E9] shadow-[0_1px_0_rgba(48,42,28,0.04),0_1px_3px_rgba(48,42,28,0.08)]">
-                    <div className="flex items-center justify-between gap-4 border-b border-[#DED8CC] px-4 py-3">
-                        <h3 className="font-display text-[15px] font-medium leading-tight text-[#302A1C]">
-                            Финансовые операции по проекту
-                        </h3>
+            {viewMode === 'documents' ? (
+                <PaymentDocumentsView
+                    expenses={expenses}
+                    documents={documents}
+                    labelOf={labelOf}
+                    canEdit={canEdit}
+                    selectedId={selectedDocId}
+                    onSelect={setSelectedDocId}
+                    viewSwitch={viewSwitch}
+                    headerActions={canEdit ? documentButton : null}
+                    onEditDocument={(id) => setDocModal({ editingId: id })}
+                    onDeleteDocument={handleDeleteDocument}
+                    onAddPayment={(id) => setPaymentModal({ docId: id, paymentId: null })}
+                    onEditPayment={(id, pid) => setPaymentModal({ docId: id, paymentId: pid })}
+                    onDeletePayment={handleDeletePayment}
+                    onEditOperation={handleOpenEditRow}
+                />
+            ) : (
+                /* Расходы + диаграмма */
+                <div className="grid grid-cols-1 gap-4 xl:grid-cols-5 items-start">
+                    <div className="xl:col-span-3 overflow-hidden rounded-[18px] border border-[#DED8CC] bg-[#F8F3E9] shadow-[0_1px_0_rgba(48,42,28,0.04),0_1px_3px_rgba(48,42,28,0.08)]">
+                        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-[#DED8CC] px-4 py-3">
+                            <div className="flex items-center gap-3">
+                                <h3 className="font-display text-[15px] font-medium leading-tight text-[#302A1C]">
+                                    Финансовые операции по проекту
+                                </h3>
+                                {viewSwitch}
+                            </div>
 
-                        {canEdit && (
-                            <div className="flex items-center gap-2">
-                                <button
-                                    type="button"
-                                    onClick={handleOpenAddIncome}
-                                    className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11px] font-medium transition-colors border-[#9bc49f] bg-[#4f8a5c] text-white shadow-[0_1px_2px_rgba(47,94,63,0.18)] hover:bg-[#447a51]"
-                                >
-                                    Поступление
-                                </button>
-                                <button
-                                    type="button"
-                                    onClick={handleOpenAddExpense}
-                                    className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11px] font-medium transition-colors border-[#D8B978] bg-[#B48444] text-white shadow-[0_1px_2px_rgba(132,91,37,0.18)] hover:bg-[#A6783D]"
-                                >
-                                    Расход
-                                </button>
+                            {canEdit && (
+                                <div className="flex items-center gap-2">
+                                    {documentButton}
+                                    <button
+                                        type="button"
+                                        onClick={handleOpenAddIncome}
+                                        className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11px] font-medium transition-colors border-[#9bc49f] bg-[#4f8a5c] text-white shadow-[0_1px_2px_rgba(47,94,63,0.18)] hover:bg-[#447a51]"
+                                    >
+                                        Поступление
+                                    </button>
+                                    <button
+                                        type="button"
+                                        onClick={handleOpenAddExpense}
+                                        className="inline-flex h-8 shrink-0 items-center justify-center gap-1.5 rounded-lg border px-3 text-[11px] font-medium transition-colors border-[#D8B978] bg-[#B48444] text-white shadow-[0_1px_2px_rgba(132,91,37,0.18)] hover:bg-[#A6783D]"
+                                    >
+                                        Расход
+                                    </button>
+                                </div>
+                            )}
+                        </div>
+
+                        <div className="overflow-x-auto">
+                            <table className="w-full min-w-[680px] border-collapse text-left">
+                                <thead>
+                                <tr className="border-b border-[#DED8CC] bg-[#F8F3E9]">
+                                    <ColumnFilterHeader label="Дата" options={dateOptions} value={dateFilter} onChange={setDateFilter} />
+                                    <ColumnFilterHeader label="Вид операции" options={categoryOptions} value={categoryFilter} onChange={setCategoryFilter} />
+                                    <ColumnFilterHeader label="Документы" options={docsOptions} value={docsFilter} onChange={setDocsFilter} align="center" />
+                                    <th className="px-4 py-2.5 text-right text-[8.5px] font-semibold uppercase tracking-[0.16em] text-[#8A8574]">
+                                        Сумма
+                                    </th>
+                                    {canEdit && <th className="w-10 px-2 py-2.5" />}
+                                </tr>
+                                </thead>
+
+                                <tbody className="divide-y divide-[#DED8CC] bg-[#FBF8F2]/50">
+                                {filteredMaterialGroups.map(group => (
+                                    <React.Fragment key={group.material.id}>
+                                        <MaterialGroupHeaderRow
+                                            label={group.label}
+                                            marginPlanned={group.marginPlanned}
+                                            marginActual={group.marginActual}
+                                            colSpan={canEdit ? 5 : 4}
+                                        />
+                                        {group.rows.map(({ expense, isPlanned, isLinkedToPlan }) => (
+                                            <OperationRow
+                                                key={expense.id}
+                                                expense={expense}
+                                                isPlanned={isPlanned}
+                                                isLinkedToPlan={isLinkedToPlan}
+                                                canEdit={canEdit}
+                                                onRowClick={() => canEdit && !isPlanned && handleOpenEditRow(expense.id)}
+                                                onDelete={() => removeExpense(expense.id)}
+                                                paymentDocument={documents.find(d => d.id === expense.paymentDocumentId)}
+                                            />
+                                        ))}
+                                    </React.Fragment>
+                                ))}
+
+                                {filteredLeftoverRows.map(({ expense, isPlanned, isLinkedToPlan }) => (
+                                    <OperationRow
+                                        key={expense.id}
+                                        expense={expense}
+                                        isPlanned={isPlanned}
+                                        isLinkedToPlan={isLinkedToPlan}
+                                        canEdit={canEdit}
+                                        onRowClick={() => canEdit && !isPlanned && handleOpenEditRow(expense.id)}
+                                        onDelete={() => removeExpense(expense.id)}
+                                        paymentDocument={documents.find(d => d.id === expense.paymentDocumentId)}
+                                    />
+                                ))}
+
+                                {!hasAnyVisibleRows && (
+                                    <tr>
+                                        <td
+                                            colSpan={canEdit ? 5 : 4}
+                                            className="px-4 py-10 text-center"
+                                        >
+                                            <p className="text-[12px] font-medium text-[#8A8574]">
+                                                {allRows.length === 0 ? 'Расходы пока не добавлены' : 'Нет расходов по выбранным фильтрам'}
+                                            </p>
+                                        </td>
+                                    </tr>
+                                )}
+                                </tbody>
+                            </table>
+                        </div>
+                    </div>
+
+                    <div className="xl:col-span-2 rounded-[18px] border border-[#DED8CC] bg-[#F8F3E9] p-5 shadow-[0_1px_0_rgba(48,42,28,0.04),0_1px_3px_rgba(48,42,28,0.08)]">
+                        <p className={cn(DASHBOARD_CARD_LABEL, 'mb-4 text-center text-[#8A8574]')}>
+                            Структура расходов
+                        </p>
+
+                        {actualExpenseOperations.length > 0 ? (() => {
+                            const chartData = actualExpenseOperations.reduce((acc: { name: string; value: number }[], exp) => {
+                                const existing = acc.find(item => item.name === exp.category);
+                                if (existing) {
+                                    existing.value += exp.amount;
+                                } else {
+                                    acc.push({ name: exp.category, value: exp.amount });
+                                }
+                                return acc;
+                            }, []);
+                            return (
+                                <div className="h-[300px]">
+                                    <ResponsiveContainer width="100%" height="100%">
+                                        <PieChart>
+                                            <Pie
+                                                data={chartData}
+                                                dataKey="value"
+                                                nameKey="name"
+                                                innerRadius={54}
+                                                outerRadius={80}
+                                                paddingAngle={2}
+                                                stroke="none"
+                                            >
+                                                {chartData.map((entry, index) => (
+                                                    <Cell
+                                                        key={`expense-cell-${entry.name}-${index}`}
+                                                        fill={getExpenseCategoryColor(entry.name, index)}
+                                                    />
+                                                ))}
+                                            </Pie>
+                                            <Tooltip
+                                                formatter={(value: number) => formatCurrency(value)}
+                                                contentStyle={{
+                                                    borderRadius: 12,
+                                                    border: '1px solid #DED8CC',
+                                                    background: '#FBF8F2',
+                                                    color: '#302A1C',
+                                                    boxShadow: '0 8px 20px rgba(48,42,28,0.08)',
+                                                    fontSize: 12,
+                                                }}
+                                            />
+                                            <Legend
+                                                verticalAlign="bottom"
+                                                align="center"
+                                                iconType="circle"
+                                                iconSize={8}
+                                                wrapperStyle={{ paddingTop: 16, fontSize: 11.5, color: '#59523E' }}
+                                            />
+                                        </PieChart>
+                                    </ResponsiveContainer>
+                                </div>
+                            );
+                        })() : (
+                            <div className="flex h-[260px] flex-col items-center justify-center text-center">
+                                <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-[#EFE7D7] text-[#B8AE9A]">
+                                    <PieChartIcon size={22} strokeWidth={1.8} />
+                                </div>
+                                <p className="text-[12px] font-medium text-[#8A8574]">
+                                    Фактических расходов пока нет
+                                </p>
                             </div>
                         )}
                     </div>
-
-                    <div className="overflow-x-auto">
-                        <table className="w-full min-w-[680px] border-collapse text-left">
-                            <thead>
-                            <tr className="border-b border-[#DED8CC] bg-[#F8F3E9]">
-                                <ColumnFilterHeader label="Дата" options={dateOptions} value={dateFilter} onChange={setDateFilter} />
-                                <ColumnFilterHeader label="Вид операции" options={categoryOptions} value={categoryFilter} onChange={setCategoryFilter} />
-                                <ColumnFilterHeader label="Документы" options={docsOptions} value={docsFilter} onChange={setDocsFilter} align="center" />
-                                <th className="px-4 py-2.5 text-right text-[8.5px] font-semibold uppercase tracking-[0.16em] text-[#8A8574]">
-                                    Сумма
-                                </th>
-                                {canEdit && <th className="w-10 px-2 py-2.5" />}
-                            </tr>
-                            </thead>
-
-                            <tbody className="divide-y divide-[#DED8CC] bg-[#FBF8F2]/50">
-                            {filteredMaterialGroups.map(group => (
-                                <React.Fragment key={group.material.id}>
-                                    <MaterialGroupHeaderRow
-                                        label={group.label}
-                                        marginPlanned={group.marginPlanned}
-                                        marginActual={group.marginActual}
-                                        colSpan={canEdit ? 5 : 4}
-                                    />
-                                    {group.rows.map(({ expense, isPlanned, isLinkedToPlan }) => (
-                                        <OperationRow
-                                            key={expense.id}
-                                            expense={expense}
-                                            isPlanned={isPlanned}
-                                            isLinkedToPlan={isLinkedToPlan}
-                                            canEdit={canEdit}
-                                            onRowClick={() => canEdit && !isPlanned && handleOpenEditRow(expense.id)}
-                                            onDelete={() => removeExpense(expense.id)}
-                                        />
-                                    ))}
-                                </React.Fragment>
-                            ))}
-
-                            {filteredLeftoverRows.map(({ expense, isPlanned, isLinkedToPlan }) => (
-                                <OperationRow
-                                    key={expense.id}
-                                    expense={expense}
-                                    isPlanned={isPlanned}
-                                    isLinkedToPlan={isLinkedToPlan}
-                                    canEdit={canEdit}
-                                    onRowClick={() => canEdit && !isPlanned && handleOpenEditRow(expense.id)}
-                                    onDelete={() => removeExpense(expense.id)}
-                                />
-                            ))}
-
-                            {!hasAnyVisibleRows && (
-                                <tr>
-                                    <td
-                                        colSpan={canEdit ? 5 : 4}
-                                        className="px-4 py-10 text-center"
-                                    >
-                                        <p className="text-[12px] font-medium text-[#8A8574]">
-                                            {allRows.length === 0 ? 'Расходы пока не добавлены' : 'Нет расходов по выбранным фильтрам'}
-                                        </p>
-                                    </td>
-                                </tr>
-                            )}
-                            </tbody>
-                        </table>
-                    </div>
                 </div>
-
-                <div className="xl:col-span-2 rounded-[18px] border border-[#DED8CC] bg-[#F8F3E9] p-5 shadow-[0_1px_0_rgba(48,42,28,0.04),0_1px_3px_rgba(48,42,28,0.08)]">
-                    <p className={cn(DASHBOARD_CARD_LABEL, 'mb-4 text-center text-[#8A8574]')}>
-                        Структура расходов
-                    </p>
-
-                    {actualExpenseOperations.length > 0 ? (() => {
-                        const chartData = actualExpenseOperations.reduce((acc: { name: string; value: number }[], exp) => {
-                            const existing = acc.find(item => item.name === exp.category);
-                            if (existing) {
-                                existing.value += exp.amount;
-                            } else {
-                                acc.push({ name: exp.category, value: exp.amount });
-                            }
-                            return acc;
-                        }, []);
-                        return (
-                            <div className="h-[300px]">
-                                <ResponsiveContainer width="100%" height="100%">
-                                    <PieChart>
-                                        <Pie
-                                            data={chartData}
-                                            dataKey="value"
-                                            nameKey="name"
-                                            innerRadius={54}
-                                            outerRadius={80}
-                                            paddingAngle={2}
-                                            stroke="none"
-                                        >
-                                            {chartData.map((entry, index) => (
-                                                <Cell
-                                                    key={`expense-cell-${entry.name}-${index}`}
-                                                    fill={getExpenseCategoryColor(entry.name, index)}
-                                                />
-                                            ))}
-                                        </Pie>
-                                        <Tooltip
-                                            formatter={(value: number) => formatCurrency(value)}
-                                            contentStyle={{
-                                                borderRadius: 12,
-                                                border: '1px solid #DED8CC',
-                                                background: '#FBF8F2',
-                                                color: '#302A1C',
-                                                boxShadow: '0 8px 20px rgba(48,42,28,0.08)',
-                                                fontSize: 12,
-                                            }}
-                                        />
-                                        <Legend
-                                            verticalAlign="bottom"
-                                            align="center"
-                                            iconType="circle"
-                                            iconSize={8}
-                                            wrapperStyle={{ paddingTop: 16, fontSize: 11.5, color: '#59523E' }}
-                                        />
-                                    </PieChart>
-                                </ResponsiveContainer>
-                            </div>
-                        );
-                    })() : (
-                        <div className="flex h-[260px] flex-col items-center justify-center text-center">
-                            <div className="mb-3 flex h-12 w-12 items-center justify-center rounded-full bg-[#EFE7D7] text-[#B8AE9A]">
-                                <PieChartIcon size={22} strokeWidth={1.8} />
-                            </div>
-                            <p className="text-[12px] font-medium text-[#8A8574]">
-                                Фактических расходов пока нет
-                            </p>
-                        </div>
-                    )}
-                </div>
-            </div>
+            )}
 
             <AnimatePresence>
                 {modalMode === 'expense' && (
@@ -550,6 +740,7 @@ function FinanceTab({
                         expenses={expenses}
                         editingExpense={editingExpense}
                         contractSum={f.contractSum || 0}
+                        documents={documents}
                         accessToken={accessToken}
                         onConnectCalendar={onConnectCalendar}
                         onClose={() => { setModalMode(null); setEditingExpenseId(null); }}
@@ -559,11 +750,40 @@ function FinanceTab({
                 {modalMode === 'income' && (
                     <IncomeModal
                         project={project}
+                        expenses={expenses}
+                        documents={documents}
                         editingExpense={editingExpense}
                         accessToken={accessToken}
                         onConnectCalendar={onConnectCalendar}
                         onClose={() => { setModalMode(null); setEditingExpenseId(null); }}
                         onSave={handleSaveExpense}
+                    />
+                )}
+                {docModal && (
+                    <PaymentDocumentModal
+                        key={docModal.editingId || 'new'}
+                        project={project}
+                        documents={documents}
+                        expenses={expenses}
+                        materialOptions={materialOptions}
+                        editingDoc={docModalEditing}
+                        defaultType={docModal.defaultType}
+                        accessToken={accessToken}
+                        onConnectCalendar={onConnectCalendar}
+                        onPreview={(d) => reconcileDocumentOperations(d, expenses, labelOf).changes}
+                        onClose={() => setDocModal(null)}
+                        onSave={handleSaveDocument}
+                    />
+                )}
+                {paymentModalDoc && (
+                    <PaymentModal
+                        key={`${paymentModalDoc.id}-${paymentModal?.paymentId || 'new'}`}
+                        doc={paymentModalDoc}
+                        expenses={expenses}
+                        editingPayment={paymentModalEditing}
+                        labelOf={labelOf}
+                        onClose={() => setPaymentModal(null)}
+                        onSave={(p) => handleSavePayment(paymentModalDoc.id, p)}
                     />
                 )}
             </AnimatePresence>
@@ -694,8 +914,10 @@ function MaterialGroupHeaderRow({ label, marginPlanned, marginActual, colSpan }:
 /** Одна строка операции (план/факт-расход или поступление) в таблице финансовых
  * операций — вынесена в отдельный компонент, т.к. используется и внутри групп
  * по материалу, и в безымянном хвосте операций без материала. */
-function OperationRow({ expense, isPlanned, isLinkedToPlan, canEdit, onRowClick, onDelete }: {
+function OperationRow({ expense, isPlanned, isLinkedToPlan, canEdit, onRowClick, onDelete, paymentDocument }: {
     expense: Expense;
+    /** Платёжный документ операции (если есть) — файлы подтверждения лежат на нём. */
+    paymentDocument?: PaymentDocument;
     isPlanned: boolean;
     /** Только у фактических строк, реально привязанных к конкретному плановому
      * расходу — у них нужен отступ (визуально "дочерняя" строка). Свободные
@@ -730,16 +952,22 @@ function OperationRow({ expense, isPlanned, isLinkedToPlan, canEdit, onRowClick,
                 {expense.description && (
                     <p className="text-[11px] text-[#8A8574] truncate mt-0.5 max-w-[220px]">{expense.description}</p>
                 )}
+                {paymentDocument && !expense.paymentId && (
+                    <p className="text-[10.5px] text-[#B48444] truncate mt-0.5 max-w-[220px]">Счёт: {paymentDocument.name}</p>
+                )}
             </td>
 
             <td className="px-4 py-3 text-center">
-                {expense.receipts && expense.receipts.length > 0 ? (
-                    <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#8A8574]">
-                        <Paperclip size={12} /> {expense.receipts.length}
-                    </span>
-                ) : (
-                    <span className="text-[11px] text-[#C9C2AE]">—</span>
-                )}
+                {(() => {
+                    const filesCount = (expense.receipts?.length || 0) + (paymentDocument?.receipts?.length || 0);
+                    return filesCount > 0 ? (
+                        <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[#8A8574]">
+                            <Paperclip size={12} /> {filesCount}
+                        </span>
+                    ) : (
+                        <span className="text-[11px] text-[#C9C2AE]">—</span>
+                    );
+                })()}
             </td>
 
             <td className="px-4 py-3 text-right">
@@ -747,7 +975,7 @@ function OperationRow({ expense, isPlanned, isLinkedToPlan, canEdit, onRowClick,
             className="font-mono text-[12.5px] font-bold tabular-nums"
             style={{ color: isPlanned ? '#4A4636' : (expense.operationType === 'income' ? '#2f5e3f' : '#9B3F54') }}
         >
-          {formatCurrency(expense.amount)}
+          {isPlanned ? formatCurrency(expense.amount) : `${formatMoney(expense.amount)} ₽`}
         </span>
             </td>
 
@@ -897,9 +1125,10 @@ function ContractSumInput({
  * создать новое значение прямо тут), чтобы справочник не разрастался мусором —
  * на его значения (конкретно на 5 автоматических категорий) завязана бизнес-логика.
  */
-function ExpenseModal({ project, expenses, editingExpense, contractSum, accessToken, onConnectCalendar, onClose, onSave }: {
+function ExpenseModal({ project, expenses, documents, editingExpense, contractSum, accessToken, onConnectCalendar, onClose, onSave }: {
     project: Project;
     expenses: Expense[];
+    documents: PaymentDocument[];
     editingExpense: Expense | null;
     contractSum: number;
     accessToken?: string | null;
@@ -916,6 +1145,7 @@ function ExpenseModal({ project, expenses, editingExpense, contractSum, accessTo
     const [category, setCategory] = useState(editingExpense?.category || '');
     const [materialId, setMaterialId] = useState(editingExpense?.materialId || '');
     const [plannedExpenseId, setPlannedExpenseId] = useState(editingExpense?.plannedExpenseId || '');
+    const [paymentDocumentId, setPaymentDocumentId] = useState(editingExpense?.paymentDocumentId || '');
     const [description, setDescription] = useState(editingExpense?.description || '');
     const [amount, setAmount] = useState(editingExpense?.amount || 0);
     const [managerPercent, setManagerPercent] = useState(editingExpense?.managerPercent || 0);
@@ -934,7 +1164,32 @@ function ExpenseModal({ project, expenses, editingExpense, contractSum, accessTo
     }, []);
 
     const plannedOptions = expenses.filter(e => (e.type || 'actual') === 'planned');
-    const materials = project.materials || [];
+    const allMaterials = project.materials || [];
+
+    // ── Платёжный документ: если выбран — вид расхода берётся из документа, а материал
+    // выбирается только из строк этого счёта. ──
+    const docOptions = documents.filter(d => d.type === 'expense');
+    const selectedDoc = docOptions.find(d => d.id === paymentDocumentId) || null;
+    const materials = selectedDoc ? allMaterials.filter(m => selectedDoc.lines.some(l => l.materialId === m.id)) : allMaterials;
+    const docLine = selectedDoc && materialId ? selectedDoc.lines.find(l => l.materialId === materialId) : undefined;
+    const alreadyOnLine = selectedDoc && materialId
+        ? round2(expenses
+            .filter(e => e.paymentDocumentId === selectedDoc.id && e.materialId === materialId && e.id !== editingExpense?.id && (e.type || 'actual') === 'actual')
+            .reduce((sum, e) => sum + (e.amount || 0), 0))
+        : 0;
+    const lineRemaining = docLine ? round2(docLine.amount - alreadyOnLine) : 0;
+
+    const handleSelectDocument = (id: string) => {
+        setPaymentDocumentId(id);
+        const d = docOptions.find(x => x.id === id);
+        if (!d) return;
+        if (d.category) setCategory(d.category);
+        if (materialId && !d.lines.some(l => l.materialId === materialId)) setMaterialId('');
+        if (plannedExpenseId) {
+            const planned = expenses.find(e => e.id === plannedExpenseId);
+            if (planned && planned.category !== d.category) setPlannedExpenseId('');
+        }
+    };
 
     const isManagerBonus = category.toLowerCase() === 'бонус менеджера';
     // База для бонуса менеджера — контракт минус прочие РАСХОДЫ (поступления сюда
@@ -1072,8 +1327,15 @@ function ExpenseModal({ project, expenses, editingExpense, contractSum, accessTo
 
     const handleSubmit = async () => {
         if (!category || effectiveAmount <= 0 || !date) return;
+        if (selectedDoc && !materialId) return;
         setIsSaving(true);
         try {
+            // Для операции по счёту план привязывается сам, если по этому материалу и виду расхода он один.
+            let linkedPlanId = plannedExpenseId;
+            if (!linkedPlanId && selectedDoc && materialId) {
+                const candidates = plannedOptions.filter(p => p.materialId === materialId && p.category === category);
+                if (candidates.length === 1) linkedPlanId = candidates[0].id;
+            }
             const expenseData: Expense = {
                 id: editingExpense?.id || crypto.randomUUID(),
                 date,
@@ -1081,7 +1343,8 @@ function ExpenseModal({ project, expenses, editingExpense, contractSum, accessTo
                 type: 'actual',
                 operationType: 'expense',
                 materialId: materialId || undefined,
-                plannedExpenseId: plannedExpenseId || undefined,
+                plannedExpenseId: linkedPlanId || undefined,
+                paymentDocumentId: paymentDocumentId || undefined,
                 amount: effectiveAmount,
                 description: description || undefined,
                 managerPercent: isManagerBonus && managerPercent > 0 ? managerPercent : undefined,
@@ -1113,7 +1376,26 @@ function ExpenseModal({ project, expenses, editingExpense, contractSum, accessTo
 
                 <div className="flex-1 overflow-y-auto p-6 space-y-5 custom-scrollbar">
                     {/* Ссылка на плановый расход — определяет, откуда идёт факт */}
-                    {plannedOptions.length > 0 && (
+                    {docOptions.length > 0 && (
+                        <div>
+                            <label className={labelClass}>Платёжный документ</label>
+                            <select
+                                value={paymentDocumentId}
+                                onChange={e => handleSelectDocument(e.target.value)}
+                                className={selectClass}
+                            >
+                                <option value="">— без платёжного документа —</option>
+                                {docOptions.map(d => (
+                                    <option key={d.id} value={d.id}>{d.name}</option>
+                                ))}
+                            </select>
+                            {selectedDoc && (
+                                <p className="text-[10.5px] text-ink-4 mt-1">Вид расхода берётся из документа, материал — из строк документа. Файлы хранятся на документе.</p>
+                            )}
+                        </div>
+                    )}
+
+                    {plannedOptions.length > 0 && !selectedDoc && (
                         <div>
                             <label className={labelClass}>Ссылка на плановый расход</label>
                             <select
@@ -1185,7 +1467,7 @@ function ExpenseModal({ project, expenses, editingExpense, contractSum, accessTo
                             <select
                                 value={category}
                                 onChange={e => setCategory(e.target.value)}
-                                disabled={!!plannedExpenseId}
+                                disabled={!!plannedExpenseId || !!selectedDoc}
                                 className={selectClass}
                             >
                                 <option value="">Выберите вид расхода...</option>
@@ -1196,7 +1478,7 @@ function ExpenseModal({ project, expenses, editingExpense, contractSum, accessTo
                                     <option key={cat} value={cat}>{cat}</option>
                                 ))}
                             </select>
-                            {plannedExpenseId && (
+                            {plannedExpenseId && !selectedDoc && (
                                 <p className="text-[10.5px] text-ink-4 mt-1">Подставлено из плана — снимите привязку к плану, чтобы изменить</p>
                             )}
                         </div>
@@ -1205,14 +1487,20 @@ function ExpenseModal({ project, expenses, editingExpense, contractSum, accessTo
                             <select
                                 value={materialId}
                                 onChange={e => setMaterialId(e.target.value)}
-                                disabled={!!plannedExpenseId}
+                                disabled={!!plannedExpenseId && !selectedDoc}
                                 className={selectClass}
                             >
-                                <option value="">— не привязан —</option>
+                                <option value="">{selectedDoc ? 'Выберите материал…' : '— не привязан —'}</option>
                                 {materials.map(m => (
-                                    <option key={m.id} value={m.id}>{getMaterialShortLabel(m)} — {formatCurrency(m.quantity * m.salePrice)}</option>
+                                    <option key={m.id} value={m.id}>{getMaterialShortLabel(m)}{selectedDoc ? '' : ` — ${formatCurrency(m.quantity * m.salePrice)}`}</option>
                                 ))}
                             </select>
+                            {docLine && (
+                                <p className={cn('text-[10.5px] mt-1', effectiveAmount > lineRemaining + 0.004 ? 'text-[#B48444] font-medium' : 'text-ink-4')}>
+                                    По счёту {formatMoney(docLine.amount)} ₽, уже внесено {formatMoney(alreadyOnLine)} ₽, осталось {formatMoney(Math.max(0, lineRemaining))} ₽
+                                    {effectiveAmount > lineRemaining + 0.004 ? ' — вы вводите больше остатка по счёту' : ''}
+                                </p>
+                            )}
                         </div>
                     </div>
 
@@ -1228,77 +1516,84 @@ function ExpenseModal({ project, expenses, editingExpense, contractSum, accessTo
                         />
                     </div>
 
-                    <div>
-                        <label className={labelClass}>Документы, подтверждающие расход</label>
+                    {selectedDoc ? (
+                        <div className="rounded-md bg-surface-2 border border-line px-3 py-2.5 text-[12px] text-ink-3 leading-snug">
+                            Документы к этой операции хранятся на платёжном документе «{selectedDoc.name}» — добавить файлы можно в окне «Редактировать» самого документа.
+                            {receipts.length > 0 && ' Уже прикреплённые к этой операции файлы будут перенесены в документ при сохранении.'}
+                        </div>
+                    ) : (
+                        <div>
+                            <label className={labelClass}>Документы, подтверждающие расход</label>
 
-                        {!accessToken && onConnectCalendar && (
-                            <div className="rounded-xl border border-ochre/35 bg-[#FBF5E8] px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
-                                <p className="text-[12px] text-ink-3 leading-snug">
-                                    Чтобы прикреплять документы, подключите Google.
-                                </p>
-                                <button
-                                    type="button"
-                                    onClick={handleConnectGoogle}
-                                    disabled={isConnecting}
-                                    className="shrink-0 h-8 px-3 rounded-lg text-[12px] font-semibold bg-[#A67C3C] text-white hover:bg-[#956f35] disabled:opacity-50 transition-colors whitespace-nowrap"
-                                >
-                                    {isConnecting ? 'Подключение…' : 'Подключить Google'}
-                                </button>
-                            </div>
-                        )}
+                            {!accessToken && onConnectCalendar && (
+                                <div className="rounded-xl border border-ochre/35 bg-[#FBF5E8] px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
+                                    <p className="text-[12px] text-ink-3 leading-snug">
+                                        Чтобы прикреплять документы, подключите Google.
+                                    </p>
+                                    <button
+                                        type="button"
+                                        onClick={handleConnectGoogle}
+                                        disabled={isConnecting}
+                                        className="shrink-0 h-8 px-3 rounded-lg text-[12px] font-semibold bg-[#A67C3C] text-white hover:bg-[#956f35] disabled:opacity-50 transition-colors whitespace-nowrap"
+                                    >
+                                        {isConnecting ? 'Подключение…' : 'Подключить Google'}
+                                    </button>
+                                </div>
+                            )}
 
-                        {receipts.length > 0 && (
-                            <div className="flex flex-col gap-1.5 mb-3">
-                                {receipts.map(receipt => (
-                                    <div key={receipt.id} className="flex items-center gap-2.5 px-3 py-2 rounded-md bg-surface-2 border border-line">
-                                        <FileText size={14} className="text-ink-3 shrink-0" />
-                                        <span className="flex-1 min-w-0 text-[12.5px] text-ink truncate">{receipt.fileName}</span>
-                                        <a
-                                            href={receipt.driveFileLink}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="shrink-0 inline-flex items-center gap-1 text-[11.5px] font-medium text-ochre hover:underline"
-                                        >
-                                            <ExternalLink size={11} /> Открыть
-                                        </a>
-                                        <button
-                                            type="button"
-                                            onClick={() => handleRemoveReceipt(receipt)}
-                                            className="shrink-0 w-6 h-6 rounded-md flex items-center justify-center text-ink-3 hover:text-terracotta hover:bg-terracotta/5 transition-colors"
-                                            title="Удалить документ"
-                                        >
-                                            <Trash2 size={12} />
-                                        </button>
-                                    </div>
-                                ))}
-                            </div>
-                        )}
+                            {receipts.length > 0 && (
+                                <div className="flex flex-col gap-1.5 mb-3">
+                                    {receipts.map(receipt => (
+                                        <div key={receipt.id} className="flex items-center gap-2.5 px-3 py-2 rounded-md bg-surface-2 border border-line">
+                                            <FileText size={14} className="text-ink-3 shrink-0" />
+                                            <span className="flex-1 min-w-0 text-[12.5px] text-ink truncate">{receipt.fileName}</span>
+                                            <a
+                                                href={receipt.driveFileLink}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="shrink-0 inline-flex items-center gap-1 text-[11.5px] font-medium text-ochre hover:underline"
+                                            >
+                                                <ExternalLink size={11} /> Открыть
+                                            </a>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleRemoveReceipt(receipt)}
+                                                className="shrink-0 w-6 h-6 rounded-md flex items-center justify-center text-ink-3 hover:text-terracotta hover:bg-terracotta/5 transition-colors"
+                                                title="Удалить документ"
+                                            >
+                                                <Trash2 size={12} />
+                                            </button>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
 
-                        <input
-                            ref={fileInputRef}
-                            type="file"
-                            multiple
-                            className="hidden"
-                            onChange={e => handleAttachFiles(e.target.files)}
-                        />
-                        <button
-                            type="button"
-                            onClick={async () => {
-                                // Если доступ к Диску истёк — сначала обновляем его (короткое окно Google),
-                                // и только потом открываем выбор файла.
-                                if (!getStoredGoogleToken()) {
-                                    const t = await ensureGoogleToken();
-                                    if (!t) return;
-                                }
-                                fileInputRef.current?.click();
-                            }}
-                            disabled={isUploading}
-                            className="w-full inline-flex items-center justify-center gap-2 h-9 rounded-md text-[12.5px] font-semibold border border-line bg-surface hover:bg-surface-2 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                        >
-                            {isUploading ? <Loader2 size={14} className="animate-spin" /> : <Paperclip size={14} />}
-                            {isUploading ? 'Загружаем…' : 'Добавить документ'}
-                        </button>
-                    </div>
+                            <input
+                                ref={fileInputRef}
+                                type="file"
+                                multiple
+                                className="hidden"
+                                onChange={e => handleAttachFiles(e.target.files)}
+                            />
+                            <button
+                                type="button"
+                                onClick={async () => {
+                                    // Если доступ к Диску истёк — сначала обновляем его (короткое окно Google),
+                                    // и только потом открываем выбор файла.
+                                    if (!getStoredGoogleToken()) {
+                                        const t = await ensureGoogleToken();
+                                        if (!t) return;
+                                    }
+                                    fileInputRef.current?.click();
+                                }}
+                                disabled={isUploading}
+                                className="w-full inline-flex items-center justify-center gap-2 h-9 rounded-md text-[12.5px] font-semibold border border-line bg-surface hover:bg-surface-2 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                            >
+                                {isUploading ? <Loader2 size={14} className="animate-spin" /> : <Paperclip size={14} />}
+                                {isUploading ? 'Загружаем…' : 'Добавить документ'}
+                            </button>
+                        </div>
+                    )}
                 </div>
 
                 <div className="px-6 py-4 border-t border-line flex items-center justify-end gap-2 shrink-0 bg-surface-2/30">
@@ -1307,7 +1602,7 @@ function ExpenseModal({ project, expenses, editingExpense, contractSum, accessTo
                     </button>
                     <button
                         onClick={handleSubmit}
-                        disabled={!category || effectiveAmount <= 0 || !date || isSaving}
+                        disabled={!category || effectiveAmount <= 0 || !date || isSaving || (!!selectedDoc && !materialId)}
                         className="px-4 py-2 rounded-md text-[13px] font-semibold bg-ink text-bg hover:bg-ink/90 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                     >
                         {isSaving ? 'Сохранение…' : (isEditing ? 'Сохранить изменения' : 'Зафиксировать расход')}
@@ -1333,8 +1628,10 @@ function findProjectMaterialById(project: Project, materialId?: string): Project
  * нет. type/operationType проставляются автоматически в handleSubmit, на самой
  * форме этих полей нет вообще (как и договаривались).
  */
-function IncomeModal({ project, editingExpense, accessToken, onConnectCalendar, onClose, onSave }: {
+function IncomeModal({ project, expenses, documents, editingExpense, accessToken, onConnectCalendar, onClose, onSave }: {
     project: Project;
+    expenses: Expense[];
+    documents: PaymentDocument[];
     editingExpense: Expense | null;
     accessToken?: string | null;
     onConnectCalendar?: () => Promise<boolean>;
@@ -1347,7 +1644,22 @@ function IncomeModal({ project, editingExpense, accessToken, onConnectCalendar, 
 
     const [date, setDate] = useState(editingExpense?.date || '');
     const [amount, setAmount] = useState(editingExpense?.amount || 0);
+    // Сумма поступления вводится с копейками (до 2 знаков после запятой). Текст храним отдельно,
+    // чтобы можно было набрать «200 000,5», не теряя запятую посреди ввода.
+    const [amountText, setAmountText] = useState(
+        editingExpense?.amount ? editingExpense.amount.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) : ''
+    );
+    const handleAmountChange = (value: string) => {
+        const cleaned = value.replace(/[^\d.,]/g, '').replace(/\./g, ',');
+        const commaIdx = cleaned.indexOf(',');
+        const intDigits = (commaIdx === -1 ? cleaned : cleaned.slice(0, commaIdx)).replace(/,/g, '');
+        const fracDigits = commaIdx === -1 ? '' : cleaned.slice(commaIdx + 1).replace(/,/g, '').slice(0, 2);
+        const intGrouped = intDigits ? Number(intDigits).toLocaleString('ru-RU') : (commaIdx !== -1 ? '0' : '');
+        setAmountText(intGrouped + (commaIdx !== -1 ? ',' + fracDigits : ''));
+        setAmount(Math.round((Number(`${intDigits || '0'}.${fracDigits || '0'}`) || 0) * 100) / 100);
+    };
     const [materialId, setMaterialId] = useState(editingExpense?.materialId || '');
+    const [paymentDocumentId, setPaymentDocumentId] = useState(editingExpense?.paymentDocumentId || '');
     const [description, setDescription] = useState(editingExpense?.description || '');
     const [receipts, setReceipts] = useState<ExpenseReceiptFile[]>(editingExpense?.receipts || []);
     const [isUploading, setIsUploading] = useState(false);
@@ -1355,7 +1667,24 @@ function IncomeModal({ project, editingExpense, accessToken, onConnectCalendar, 
     const [isSaving, setIsSaving] = useState(false);
     const fileInputRef = React.useRef<HTMLInputElement>(null);
 
-    const materials = project.materials || [];
+    const allMaterials = project.materials || [];
+    // Платёжный документ (счёт на поступление): материал — только из строк счёта.
+    const docOptions = documents.filter(d => d.type === 'income');
+    const selectedDoc = docOptions.find(d => d.id === paymentDocumentId) || null;
+    const materials = selectedDoc ? allMaterials.filter(m => selectedDoc.lines.some(l => l.materialId === m.id)) : allMaterials;
+    const docLine = selectedDoc && materialId ? selectedDoc.lines.find(l => l.materialId === materialId) : undefined;
+    const alreadyOnLine = selectedDoc && materialId
+        ? round2(expenses
+            .filter(e => e.paymentDocumentId === selectedDoc.id && e.materialId === materialId && e.id !== editingExpense?.id && (e.type || 'actual') === 'actual')
+            .reduce((sum, e) => sum + (e.amount || 0), 0))
+        : 0;
+    const lineRemaining = docLine ? round2(docLine.amount - alreadyOnLine) : 0;
+
+    const handleSelectDocument = (id: string) => {
+        setPaymentDocumentId(id);
+        const d = docOptions.find(x => x.id === id);
+        if (d && materialId && !d.lines.some(l => l.materialId === materialId)) setMaterialId('');
+    };
 
     const handleAttachFiles = async (fileList: FileList | null) => {
         if (!fileList || fileList.length === 0) return;
@@ -1423,6 +1752,7 @@ function IncomeModal({ project, editingExpense, accessToken, onConnectCalendar, 
 
     const handleSubmit = async () => {
         if (amount <= 0 || !date) return;
+        if (selectedDoc && !materialId) return;
         setIsSaving(true);
         try {
             const expenseData: Expense = {
@@ -1432,6 +1762,7 @@ function IncomeModal({ project, editingExpense, accessToken, onConnectCalendar, 
                 type: 'actual',
                 operationType: 'income',
                 materialId: materialId || undefined,
+                paymentDocumentId: paymentDocumentId || undefined,
                 amount,
                 description: description || undefined,
                 receipts: receipts.length > 0 ? receipts : undefined,
@@ -1470,14 +1801,30 @@ function IncomeModal({ project, editingExpense, accessToken, onConnectCalendar, 
                             <label className={labelClass}>Сумма, ₽</label>
                             <input
                                 type="text"
-                                inputMode="numeric"
-                                value={amount ? amount.toLocaleString('ru-RU') : ''}
-                                onChange={(e) => setAmount(Number(e.target.value.replace(/\D/g, '')) || 0)}
-                                placeholder="0"
+                                inputMode="decimal"
+                                value={amountText}
+                                onChange={(e) => handleAmountChange(e.target.value)}
+                                placeholder="0,00"
                                 className={inputClass}
                             />
                         </div>
                     </div>
+
+                    {docOptions.length > 0 && (
+                        <div>
+                            <label className={labelClass}>Платёжный документ</label>
+                            <select
+                                value={paymentDocumentId}
+                                onChange={e => handleSelectDocument(e.target.value)}
+                                className="w-full bg-surface border border-line rounded-md px-3 h-9 text-[13px] text-ink focus:border-ochre focus:outline-none transition-colors appearance-none cursor-pointer"
+                            >
+                                <option value="">— без платёжного документа —</option>
+                                {docOptions.map(d => (
+                                    <option key={d.id} value={d.id}>{d.name}</option>
+                                ))}
+                            </select>
+                        </div>
+                    )}
 
                     {materials.length > 0 && (
                         <div>
@@ -1487,12 +1834,19 @@ function IncomeModal({ project, editingExpense, accessToken, onConnectCalendar, 
                                 onChange={e => setMaterialId(e.target.value)}
                                 className="w-full bg-surface border border-line rounded-md px-3 h-9 text-[13px] text-ink focus:border-ochre focus:outline-none transition-colors appearance-none cursor-pointer"
                             >
-                                <option value="">— не привязан —</option>
+                                <option value="">{selectedDoc ? 'Выберите материал…' : '— не привязан —'}</option>
                                 {materials.map(m => (
                                     <option key={m.id} value={m.id}>{getMaterialShortLabel(m)}</option>
                                 ))}
                             </select>
-                            <p className="text-[10.5px] text-ink-4 mt-1">За какой материал заказчик сделал перечисление — необязательно</p>
+                            {docLine ? (
+                                <p className={cn('text-[10.5px] mt-1', amount > lineRemaining + 0.004 ? 'text-[#B48444] font-medium' : 'text-ink-4')}>
+                                    По счёту {formatMoney(docLine.amount)} ₽, уже внесено {formatMoney(alreadyOnLine)} ₽, осталось {formatMoney(Math.max(0, lineRemaining))} ₽
+                                    {amount > lineRemaining + 0.004 ? ' — вы вводите больше остатка по счёту' : ''}
+                                </p>
+                            ) : (
+                                <p className="text-[10.5px] text-ink-4 mt-1">За какой материал заказчик сделал перечисление — необязательно</p>
+                            )}
                         </div>
                     )}
 
@@ -1507,77 +1861,84 @@ function IncomeModal({ project, editingExpense, accessToken, onConnectCalendar, 
                         />
                     </div>
 
-                    <div>
-                        <label className={labelClass}>Документы, подтверждающие поступление</label>
+                    {selectedDoc ? (
+                        <div className="rounded-md bg-surface-2 border border-line px-3 py-2.5 text-[12px] text-ink-3 leading-snug">
+                            Документы к этой операции хранятся на платёжном документе «{selectedDoc.name}» — добавить файлы можно в окне «Редактировать» самого документа.
+                            {receipts.length > 0 && ' Уже прикреплённые к этой операции файлы будут перенесены в документ при сохранении.'}
+                        </div>
+                    ) : (
+                        <div>
+                            <label className={labelClass}>Документы, подтверждающие поступление</label>
 
-                        {!accessToken && onConnectCalendar && (
-                            <div className="rounded-xl border border-ochre/35 bg-[#FBF5E8] px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
-                                <p className="text-[12px] text-ink-3 leading-snug">
-                                    Чтобы прикреплять документы, подключите Google.
-                                </p>
-                                <button
-                                    type="button"
-                                    onClick={handleConnectGoogle}
-                                    disabled={isConnecting}
-                                    className="shrink-0 h-8 px-3 rounded-lg text-[12px] font-semibold bg-[#A67C3C] text-white hover:bg-[#956f35] disabled:opacity-50 transition-colors whitespace-nowrap"
-                                >
-                                    {isConnecting ? 'Подключение…' : 'Подключить Google'}
-                                </button>
-                            </div>
-                        )}
+                            {!accessToken && onConnectCalendar && (
+                                <div className="rounded-xl border border-ochre/35 bg-[#FBF5E8] px-4 py-3 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-3 mb-3">
+                                    <p className="text-[12px] text-ink-3 leading-snug">
+                                        Чтобы прикреплять документы, подключите Google.
+                                    </p>
+                                    <button
+                                        type="button"
+                                        onClick={handleConnectGoogle}
+                                        disabled={isConnecting}
+                                        className="shrink-0 h-8 px-3 rounded-lg text-[12px] font-semibold bg-[#A67C3C] text-white hover:bg-[#956f35] disabled:opacity-50 transition-colors whitespace-nowrap"
+                                    >
+                                        {isConnecting ? 'Подключение…' : 'Подключить Google'}
+                                    </button>
+                                </div>
+                            )}
 
-                        {receipts.length > 0 && (
-                            <div className="flex flex-col gap-1.5 mb-3">
-                                {receipts.map(receipt => (
-                                    <div key={receipt.id} className="flex items-center gap-2.5 px-3 py-2 rounded-md bg-surface-2 border border-line">
-                                        <FileText size={14} className="text-ink-3 shrink-0" />
-                                        <span className="flex-1 min-w-0 text-[12.5px] text-ink truncate">{receipt.fileName}</span>
-                                        <a
-                                            href={receipt.driveFileLink}
-                                            target="_blank"
-                                            rel="noopener noreferrer"
-                                            className="shrink-0 inline-flex items-center gap-1 text-[11.5px] font-medium text-ochre hover:underline"
-                                        >
-                                            <ExternalLink size={11} /> Открыть
-                                        </a>
-                                        <button
-                                            type="button"
-                                            onClick={() => handleRemoveReceipt(receipt)}
-                                            className="shrink-0 w-6 h-6 rounded-md flex items-center justify-center text-ink-3 hover:text-terracotta hover:bg-terracotta/5 transition-colors"
-                                            title="Удалить документ"
-                                        >
-                                            <Trash2 size={12} />
-                                        </button>
-                                    </div>
-                                ))}
-                            </div>
-                        )}
+                            {receipts.length > 0 && (
+                                <div className="flex flex-col gap-1.5 mb-3">
+                                    {receipts.map(receipt => (
+                                        <div key={receipt.id} className="flex items-center gap-2.5 px-3 py-2 rounded-md bg-surface-2 border border-line">
+                                            <FileText size={14} className="text-ink-3 shrink-0" />
+                                            <span className="flex-1 min-w-0 text-[12.5px] text-ink truncate">{receipt.fileName}</span>
+                                            <a
+                                                href={receipt.driveFileLink}
+                                                target="_blank"
+                                                rel="noopener noreferrer"
+                                                className="shrink-0 inline-flex items-center gap-1 text-[11.5px] font-medium text-ochre hover:underline"
+                                            >
+                                                <ExternalLink size={11} /> Открыть
+                                            </a>
+                                            <button
+                                                type="button"
+                                                onClick={() => handleRemoveReceipt(receipt)}
+                                                className="shrink-0 w-6 h-6 rounded-md flex items-center justify-center text-ink-3 hover:text-terracotta hover:bg-terracotta/5 transition-colors"
+                                                title="Удалить документ"
+                                            >
+                                                <Trash2 size={12} />
+                                            </button>
+                                        </div>
+                                    ))}
+                                </div>
+                            )}
 
-                        <input
-                            ref={fileInputRef}
-                            type="file"
-                            multiple
-                            className="hidden"
-                            onChange={e => handleAttachFiles(e.target.files)}
-                        />
-                        <button
-                            type="button"
-                            onClick={async () => {
-                                // Если доступ к Диску истёк — сначала обновляем его (короткое окно Google),
-                                // и только потом открываем выбор файла.
-                                if (!getStoredGoogleToken()) {
-                                    const t = await ensureGoogleToken();
-                                    if (!t) return;
-                                }
-                                fileInputRef.current?.click();
-                            }}
-                            disabled={isUploading}
-                            className="w-full inline-flex items-center justify-center gap-2 h-9 rounded-md text-[12.5px] font-semibold border border-line bg-surface hover:bg-surface-2 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
-                        >
-                            {isUploading ? <Loader2 size={14} className="animate-spin" /> : <Paperclip size={14} />}
-                            {isUploading ? 'Загружаем…' : 'Добавить документ'}
-                        </button>
-                    </div>
+                            <input
+                                ref={fileInputRef}
+                                type="file"
+                                multiple
+                                className="hidden"
+                                onChange={e => handleAttachFiles(e.target.files)}
+                            />
+                            <button
+                                type="button"
+                                onClick={async () => {
+                                    // Если доступ к Диску истёк — сначала обновляем его (короткое окно Google),
+                                    // и только потом открываем выбор файла.
+                                    if (!getStoredGoogleToken()) {
+                                        const t = await ensureGoogleToken();
+                                        if (!t) return;
+                                    }
+                                    fileInputRef.current?.click();
+                                }}
+                                disabled={isUploading}
+                                className="w-full inline-flex items-center justify-center gap-2 h-9 rounded-md text-[12.5px] font-semibold border border-line bg-surface hover:bg-surface-2 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
+                            >
+                                {isUploading ? <Loader2 size={14} className="animate-spin" /> : <Paperclip size={14} />}
+                                {isUploading ? 'Загружаем…' : 'Добавить документ'}
+                            </button>
+                        </div>
+                    )}
                 </div>
 
                 <div className="px-6 py-4 border-t border-line flex items-center justify-end gap-2 shrink-0 bg-surface-2/30">
@@ -1586,7 +1947,7 @@ function IncomeModal({ project, editingExpense, accessToken, onConnectCalendar, 
                     </button>
                     <button
                         onClick={handleSubmit}
-                        disabled={amount <= 0 || !date || isSaving}
+                        disabled={amount <= 0 || !date || isSaving || (!!selectedDoc && !materialId)}
                         className="px-4 py-2 rounded-md text-[13px] font-semibold bg-ink text-bg hover:bg-ink/90 disabled:opacity-50 disabled:cursor-not-allowed transition-colors"
                     >
                         {isSaving ? 'Сохранение…' : (isEditing ? 'Сохранить изменения' : 'Зафиксировать поступление')}
