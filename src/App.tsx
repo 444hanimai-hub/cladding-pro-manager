@@ -44,7 +44,12 @@ export default function App() {
   const [appUser, setAppUser] = useState<AppUser | null>(null);
   const [accessToken, setAccessToken] = useState<string | null>(getStoredGoogleToken);
   const [loading, setLoading] = useState(true);
-  const [activeTab, setActiveTab] = useState<'dashboard' | 'projects' | 'directories' | 'settings'>('dashboard');
+  // Раздел можно открыть по ссылке вида #/directories — так пункты левого меню
+  // открываются в новой вкладке, а текущая (например, с проектом) остаётся как есть.
+  const [activeTab, setActiveTab] = useState<'dashboard' | 'projects' | 'directories' | 'settings'>(() => {
+    const fromHash = typeof window !== 'undefined' ? window.location.hash.replace(/^#\/?/, '') : '';
+    return (['dashboard', 'projects', 'directories', 'settings'] as const).find(t => t === fromHash) || 'dashboard';
+  });
   const [selectedProjectId, setSelectedProjectId] = useState<string | null>(null);
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null);
   // Переключатель вида (сетка/список) для страницы «Проекты» — поднят сюда из
@@ -63,9 +68,13 @@ export default function App() {
   const isMobile = typeof window !== 'undefined' ? window.innerWidth < 1024 : false;
 
   const handleNavClick = (tab: any) => {
-    setActiveTab(tab);
-    setSelectedProjectId(null);
-    setSelectedTaskId(null);
+    // Пункт меню открывается в новой вкладке, чтобы не сбрасывать текущую работу
+    // (например, открытый проект). Если это уже открытый раздел без вложенной
+    // страницы — новая вкладка не нужна.
+    const alreadyThere = tab === activeTab && !selectedProjectId;
+    if (!alreadyThere) {
+      window.open(`${window.location.pathname}#/${tab}`, '_blank', 'noopener');
+    }
     if (isMobile) {
       setIsSidebarOpen(false);
     }
