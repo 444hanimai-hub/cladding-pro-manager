@@ -252,7 +252,9 @@ function PercentAmountFields({ total, maxPercent, initialPercent, initialAmount,
                     />
                 </div>
             </div>
-            {disabled ? null : touched && !valid ? (
+            {disabled ? null : total <= 0 ? (
+                <p className="text-[10.5px] text-ink-4">Сначала укажите материалы и суммы по счёту — затем можно ввести процент или сумму.</p>
+            ) : touched && !valid ? (
                 <p className="text-[10.5px] text-[#9B3F54] mt-1">
                     Процент должен быть больше 0 и не больше {formatPercentShort(maxPercent)} %, сумма — не больше {formatMoney(maxAmount)} ₽
                 </p>
@@ -524,20 +526,11 @@ export function PaymentDocumentModal({
                                 )}
                             </div>
 
-                            {!isEditing && (
-                                <PercentAmountFields
-                                    total={total}
-                                    maxPercent={100}
-                                    initialPercent={100}
-                                    onChange={setPa}
-                                />
-                            )}
-
                             <div>
                                 <label className={labelClass}>Материалы счёта и суммы по ним</label>
                                 <div className="space-y-2">
                                     {lines.map(line => (
-                                        <div key={line.id} className="grid grid-cols-[1fr_150px_32px] gap-2 items-start">
+                                        <div key={line.id} className="space-y-2 rounded-lg border border-line bg-surface-2/40 p-2.5">
                                             <MaterialPicker
                                                 value={line.materialId}
                                                 options={materialOptions}
@@ -545,16 +538,18 @@ export function PaymentDocumentModal({
                                                 missingLabel={line.materialId && !materialOptions.some(m => m.id === line.materialId) ? 'Материал удалён из проекта' : ''}
                                                 onChange={id => updateLine(line.id, { materialId: id })}
                                             />
-                                            <MoneyInput value={line.amount} onChange={v => updateLine(line.id, { amount: v })} placeholder="Сумма, ₽" />
-                                            <button
-                                                type="button"
-                                                onClick={() => setLines(prev => prev.filter(l => l.id !== line.id))}
-                                                disabled={lines.length <= 1}
-                                                className="h-9 w-8 flex items-center justify-center rounded-md text-ink-3 hover:text-[#9B3F54] hover:bg-[#9B3F54]/5 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
-                                                title="Убрать материал из счёта"
-                                            >
-                                                <Trash2 size={14} />
-                                            </button>
+                                            <div className="grid grid-cols-[1fr_32px] gap-2 items-center">
+                                                <MoneyInput value={line.amount} onChange={v => updateLine(line.id, { amount: v })} placeholder="Сумма по счёту, ₽" />
+                                                <button
+                                                    type="button"
+                                                    onClick={() => setLines(prev => prev.filter(l => l.id !== line.id))}
+                                                    disabled={lines.length <= 1}
+                                                    className="h-9 w-8 flex items-center justify-center rounded-md text-ink-3 hover:text-[#9B3F54] hover:bg-[#9B3F54]/5 disabled:opacity-30 disabled:hover:bg-transparent disabled:cursor-not-allowed transition-colors"
+                                                    title="Убрать материал из счёта"
+                                                >
+                                                    <Trash2 size={14} />
+                                                </button>
+                                            </div>
                                         </div>
                                     ))}
                                 </div>
@@ -575,6 +570,17 @@ export function PaymentDocumentModal({
                                     <span className="text-[11.5px] text-ink-3">Итого по счёту</span>
                                     <span className="font-mono text-[13px] font-bold text-ink tabular-nums">{formatMoney(total)} ₽</span>
                                 </div>
+                                {!isEditing && (
+                                    <div className="mt-4">
+                                        <p className={labelClass}>Фактически перечислено</p>
+                                        <PercentAmountFields
+                                            total={total}
+                                            maxPercent={100}
+                                            initialPercent={100}
+                                            onChange={setPa}
+                                        />
+                                    </div>
+                                )}
                                 {createPreview !== null && (
                                     <p className="text-[11.5px] text-ink-3 mt-2">
                                         В финансовых операциях будет зафиксировано сейчас ({formatPercentShort(pa.percent)} %): <span className="font-semibold text-ink">{formatMoney(createPreview)} ₽</span>
