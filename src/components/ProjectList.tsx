@@ -472,12 +472,7 @@ function ProjectCard({ project, allTasks, allEvents, trustDeeds, showContract, o
 
 function ProjectForm({ onClose, onCreated }: { onClose: () => void, onCreated: (id: string) => void }) {
   const [name, setName] = useState('');
-  const [client, setClient] = useState('');
-  const [clientId, setClientId] = useState<string | undefined>(undefined);
-  const [address, setAddress] = useState('');
-  const [deadline, setDeadline] = useState('');
   const [creationDate, setCreationDate] = useState(new Date().toISOString().split('T')[0]);
-  const [contractSum, setContractSum] = useState<string>('');
   const [sellerLegalEntityName, setSellerLegalEntityName] = useState('');
   const [sellerLegalEntityId, setSellerLegalEntityId] = useState<string | undefined>(undefined);
   const [submitting, setSubmitting] = useState(false);
@@ -498,29 +493,27 @@ function ProjectForm({ onClose, onCreated }: { onClose: () => void, onCreated: (
   const inputClass = "w-full bg-surface border border-line rounded-md px-3 py-2.5 text-[13px] text-ink focus:border-ochre focus:outline-none transition-colors placeholder:text-ink-4";
   const labelClass = "text-[10.5px] font-semibold uppercase tracking-[0.14em] text-ink-3 block mb-1.5";
 
+  // Обязательные поля формы: название, дата создания, ведущий менеджер, юр. лицо для продажи
+  const isValid = name.trim() !== '' && creationDate.trim() !== '' && !!leadManagerId && !!sellerLegalEntityId && sellerLegalEntityName.trim() !== '';
+
   const handleSubmit = async (e?: React.FormEvent) => {
     if (e) e.preventDefault();
-    if (!auth.currentUser || !name || !client) return;
+    if (!auth.currentUser || !isValid) return;
     setSubmitting(true);
     try {
-      let finalClientId = clientId;
-      if (!finalClientId && client) {
-        const companyRef = await addDoc(collection(db, 'companies'), { name: client, managerId: auth.currentUser.uid, createdAt: serverTimestamp() });
-        finalClientId = companyRef.id;
-      }
       const leadManager = users.find(u => u.uid === leadManagerId);
       const projectRef = await addDoc(collection(db, 'projects'), {
-        name, client, address,
-        deadline: (deadline && deadline.trim() !== "") ? new Date(deadline) : null,
+        name: name.trim(), client: '', address: '',
+        deadline: null,
         status: 'lead',
         managerId: auth.currentUser.uid,
         leadManagerId: leadManagerId,
         leadManagerName: leadManager?.displayName || '',
         sellerLegalEntityId: sellerLegalEntityId || '',
         sellerLegalEntityName: sellerLegalEntityName || '',
-        stakeholders: { client: { companyId: finalClientId || '', companyName: client, contactIds: [] } },
-        finance: { contractSum: contractSum ? Number(contractSum.replace(/\D/g, '')) : 0, managerPercentage: 0, expenses: [] },
-        createdAt: (creationDate && creationDate.trim() !== "") ? new Date(creationDate) : serverTimestamp(),
+        stakeholders: { client: { companyId: '', companyName: '', contactIds: [] } },
+        finance: { contractSum: 0, managerPercentage: 0, expenses: [] },
+        createdAt: new Date(creationDate),
         updatedAt: serverTimestamp(),
       });
 
@@ -548,28 +541,20 @@ function ProjectForm({ onClose, onCreated }: { onClose: () => void, onCreated: (
 
   return (
       <Modal isOpen={true} onClose={onClose} title="Новый проект" description="Заполните основные данные объекта"
-             footer={<div className="flex gap-4"><Button variant="outline" onClick={onClose} disabled={submitting}>Отмена</Button><Button variant="ochre" onClick={handleSubmit} disabled={submitting || !name || !client}>{submitting ? 'Создание...' : 'Создать проект'}</Button></div>}
+             footer={<div className="flex gap-4"><Button variant="outline" onClick={onClose} disabled={submitting}>Отмена</Button><Button variant="ochre" onClick={handleSubmit} disabled={submitting || !isValid}>{submitting ? 'Создание...' : 'Создать проект'}</Button></div>}
       >
         <form onSubmit={handleSubmit} className="space-y-5">
+          <div>
+            <label className={labelClass}>Название проекта <span className="text-rose-500">*</span></label>
+            <input required autoFocus value={name} onChange={e => setName(e.target.value)} className={inputClass} placeholder="Введите название..." />
+          </div>
           <div className="grid grid-cols-2 gap-4">
             <div>
-              <label className={labelClass}>Название проекта</label>
-              <input required value={name} onChange={e => setName(e.target.value)} className={inputClass} placeholder="Введите название..." />
-            </div>
-            <div>
-              <label className={labelClass}>Адрес объекта</label>
-              <input value={address} onChange={e => setAddress(e.target.value)} className={inputClass} placeholder="Город, улица..." />
-            </div>
-            <div>
-              <label className={labelClass}>Дата создания</label>
+              <label className={labelClass}>Дата создания <span className="text-rose-500">*</span></label>
               <DatePicker value={creationDate} onChange={setCreationDate} variant="compact" />
             </div>
-            <div>
-              <label className={labelClass}>Срок проекта</label>
-              <DatePicker value={deadline} onChange={setDeadline} variant="compact" />
-            </div>
             <div className="relative">
-              <label className={labelClass}>Ведущий менеджер</label>
+              <label className={labelClass}>Ведущий менеджер <span className="text-rose-500">*</span></label>
               <button
                   ref={managerTriggerRef}
                   type="button"
@@ -585,14 +570,6 @@ function ProjectForm({ onClose, onCreated }: { onClose: () => void, onCreated: (
                 <ChevronDown size={14} className="text-ink-3 shrink-0" />
               </button>
               <PortalDropdown anchorRef={managerTriggerRef} open={managerDropdownOpen} onClose={() => setManagerDropdownOpen(false)}>
-                <button type="button"
-                        onClick={() => { setLeadManagerId(''); setManagerDropdownOpen(false); }}
-                        className={cn("w-full flex items-center gap-2.5 px-3 py-2 text-[13px] text-left transition-colors",
-                            !leadManagerId ? "bg-[var(--ochre-bg)] text-[var(--ochre)] font-semibold" : "text-ink hover:bg-surface-2"
-                        )}>
-                  <UserAvatar uid="" name="" size="xs" />
-                  <span>Не назначен</span>
-                </button>
                 {users.map(u => (
                     <button key={u.uid} type="button"
                             onClick={() => { setLeadManagerId(u.uid); setManagerDropdownOpen(false); }}
@@ -605,27 +582,9 @@ function ProjectForm({ onClose, onCreated }: { onClose: () => void, onCreated: (
                 ))}
               </PortalDropdown>
             </div>
-            <div>
-              <label className={labelClass}>Сумма контракта, ₽</label>
-              <input
-                  type="text"
-                  inputMode="numeric"
-                  value={contractSum}
-                  onChange={e => {
-                    const raw = e.target.value.replace(/\D/g, '');
-                    setContractSum(raw ? Number(raw).toLocaleString('ru-RU') : '');
-                  }}
-                  className={inputClass}
-                  placeholder="0"
-              />
-            </div>
           </div>
           <div>
-            <label className={labelClass}>Заказчик</label>
-            <CompanySelect value={client} onChange={(val, id) => { setClient(val); setClientId(id); }} placeholder="Выбрать компанию из справочника..." />
-          </div>
-          <div>
-            <label className={labelClass}>Юр. лицо для продажи</label>
+            <label className={labelClass}>Юр. лицо для продажи <span className="text-rose-500">*</span></label>
             <CompanySelect
                 value={sellerLegalEntityName}
                 onChange={(val, id) => { setSellerLegalEntityName(val); setSellerLegalEntityId(id); }}

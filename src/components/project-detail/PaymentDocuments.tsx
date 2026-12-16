@@ -35,7 +35,7 @@ import { ensureGoogleToken, getStoredGoogleToken } from '../../services/googleCa
 import { ensureProjectDocsFolder, findOrCreateSubfolder, formatDateYMD } from '../../lib/googleDriveFolders';
 import { uploadFileToDrive, deleteDriveFile, buildReceiptFileName } from '../../lib/googleDriveFiles';
 
-const EXPENSES_SUBFOLDER_NAME = 'Расходы';
+const EXPENSES_SUBFOLDER_NAME = 'Документы по финансовым операциям';
 
 export interface MaterialOption {
     id: string;

@@ -28,7 +28,7 @@ import { calcMaterial } from '../../lib/materialFinance';
 import { formatMoney, round2, reconcileDocumentOperations } from '../../lib/paymentDocuments';
 import { PaymentDocumentModal, PaymentModal, PaymentDocumentsView, MaterialOption } from './PaymentDocuments';
 
-const EXPENSES_SUBFOLDER_NAME = 'Расходы';
+const EXPENSES_SUBFOLDER_NAME = 'Документы по финансовым операциям';
 
 /** Короткая склейка "Наименование · Поставщик" — для выпадающих списков формы
  * (там, где вся строка и так видна целиком, характеристики были бы избыточны). */
