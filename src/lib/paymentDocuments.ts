@@ -61,9 +61,19 @@ export function getPaymentsPercentSum(doc: PaymentDocument, exceptPaymentId?: st
         .reduce((s, p) => s + (p.percent || 0), 0);
 }
 
+/** Допуск при сравнении процентов: проценты бывают дробными и копят ошибку округления. */
+const PCT_EPS = 1e-7;
+
 /** Сколько процентов ещё можно внести доплатой (100 − уже внесённые платежи). */
 export function getRemainingPercent(doc: PaymentDocument, exceptPaymentId?: string): number {
-    return Math.max(0, 100 - getPaymentsPercentSum(doc, exceptPaymentId));
+    const left = 100 - getPaymentsPercentSum(doc, exceptPaymentId);
+    return left < PCT_EPS ? 0 : Math.round(left * 1e9) / 1e9;
+}
+
+/** Процент для подписей: до двух знаков, без лишних нулей («18», «17,99»). */
+export function formatPercentShort(p: number): string {
+    const r = Math.round((p || 0) * 100) / 100;
+    return r.toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 2 });
 }
 
 export function getDocumentOperations(doc: PaymentDocument, expenses: Expense[]): Expense[] {
@@ -105,8 +115,8 @@ export function formatPercent(p: number): string {
 /** Подпись платежа: «Предоплата 70 %», «Доплата 30 %», «Оплата 100 %». */
 export function getPaymentLabel(doc: PaymentDocument, payment: PaymentDocumentPayment): string {
     const idx = (doc.payments || []).findIndex(p => p.id === payment.id);
-    if (idx <= 0) return payment.percent >= 100 ? 'Оплата 100 %' : `Предоплата ${payment.percent} %`;
-    return `Доплата ${payment.percent} %`;
+    if (idx <= 0) return payment.percent >= 100 - PCT_EPS ? 'Оплата 100 %' : `Предоплата ${formatPercentShort(payment.percent)} %`;
+    return `Доплата ${formatPercentShort(payment.percent)} %`;
 }
 
 /** Подсказка для нового материала в счёте, где уже были платежи. */
@@ -115,10 +125,10 @@ export function describePaymentsForNewLine(doc: PaymentDocument): string {
     if (n === 0) return '';
     if (n === 1) {
         const p = doc.payments[0];
-        return p.percent >= 100 ? 'По новому материалу будет зафиксирована оплата 100 %' : `По новому материалу будет зафиксирована предоплата ${p.percent} %`;
+        return p.percent >= 100 - PCT_EPS ? 'По новому материалу будет зафиксирована оплата 100 %' : `По новому материалу будет зафиксирована предоплата ${formatPercentShort(p.percent)} %`;
     }
-    const rest = doc.payments.slice(1).map(p => `${p.percent} %`).join(', ');
-    return `По новому материалу будут зафиксированы предоплата ${doc.payments[0].percent} % и доплата ${rest}`;
+    const rest = doc.payments.slice(1).map(p => `${formatPercentShort(p.percent)} %`).join(', ');
+    return `По новому материалу будут зафиксированы предоплата ${formatPercentShort(doc.payments[0].percent)} % и доплата ${rest}`;
 }
 
 /**
@@ -155,7 +165,7 @@ export function computeLineAmounts(
     for (const p of payments) {
         cumPercent += p.percent || 0;
         const room = round2(Math.max(0, remaining - prev));
-        const closing = cumPercent >= 100;
+        const closing = cumPercent >= 100 - PCT_EPS;
         const byPercent = round2((line.amount * (p.percent || 0)) / 100);
         const amt = closing ? room : Math.min(byPercent, room);
         result.push(round2(Math.max(0, amt)));
@@ -182,10 +192,32 @@ export function buildPaymentOperations(doc: PaymentDocument, expenses: Expense[]
     const manual = existing.filter(e => !e.paymentId);
     const out: Expense[] = [];
 
-    for (const line of doc.lines || []) {
+    const lines = doc.lines || [];
+    const payments = doc.payments || [];
+    const amountsByLine: number[][] = lines.map(line => {
         const manualPaid = round2(manual.filter(e => e.materialId === line.materialId).reduce((s, e) => s + (e.amount || 0), 0));
-        const amounts = computeLineAmounts(line, doc.payments || [], manualPaid);
-        (doc.payments || []).forEach((payment, i) => {
+        return computeLineAmounts(line, payments, manualPaid);
+    });
+
+    // Если сумму платежа вводили вручную, процент — дробный, и построчные округления могут
+    // разойтись с введённым числом на копейки. Разницу (если она именно такая мелкая)
+    // относим на самую крупную строку — тогда итог платежа равен введённой сумме до копейки.
+    // Закрывающий платёж (доводит счёт до 100 %) считается как остаток и не правится.
+    let cum = 0;
+    payments.forEach((payment, pi) => {
+        cum += payment.percent || 0;
+        if (cum >= 100 - PCT_EPS || !(payment.amount && payment.amount > 0)) return;
+        const sum = round2(amountsByLine.reduce((s, a) => s + (a[pi] || 0), 0));
+        const diff = round2(payment.amount - sum);
+        if (diff === 0 || Math.abs(diff) > 0.01 * lines.length + 0.005) return;
+        let best = -1;
+        lines.forEach((l, li) => { if ((amountsByLine[li][pi] || 0) > 0 && (best === -1 || l.amount > lines[best].amount)) best = li; });
+        if (best !== -1) amountsByLine[best][pi] = round2(Math.max(0, amountsByLine[best][pi] + diff));
+    });
+
+    lines.forEach((line, li) => {
+        const amounts = amountsByLine[li];
+        payments.forEach((payment, i) => {
             const amount = amounts[i];
             if (!(amount > 0)) return;
             const prev = existingByKey.get(opKey(payment.id, line.materialId));
@@ -205,7 +237,7 @@ export function buildPaymentOperations(doc: PaymentDocument, expenses: Expense[]
             };
             out.push(op);
         });
-    }
+    });
     return out;
 }
 

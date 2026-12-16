@@ -16,6 +16,7 @@ import {
     round2,
     formatMoney,
     formatPercent,
+    formatPercentShort,
     isDocumentNameTaken,
     getDocumentTotal,
     getDocumentOperations,
@@ -153,6 +154,115 @@ function MaterialPicker({ value, options, takenIds, missingLabel, onChange }: {
     );
 }
 
+// ───────────────────────── связка «% ↔ фактическая сумма» ─────────────────────────
+
+export interface PercentAmountValue {
+    /** Процент (может быть дробным), в точности как он пойдёт в платёж. */
+    percent: number;
+    /** Заполнено, только если сумму ввели вручную (процент тогда вычислен из неё). */
+    amount?: number;
+    valid: boolean;
+}
+
+/** Текст процента: цифры и одна запятая, до 6 знаков после неё. */
+function sanitizePercentText(raw: string): string {
+    const cleaned = raw.replace(/[^\d.,]/g, '').replace(/\./g, ',');
+    const idx = cleaned.indexOf(',');
+    if (idx === -1) return cleaned.slice(0, 3);
+    return cleaned.slice(0, idx).slice(0, 3) + ',' + cleaned.slice(idx + 1).replace(/,/g, '').slice(0, 6);
+}
+
+function percentTextToNumber(text: string): number {
+    const n = Number(text.replace(',', '.'));
+    return isFinite(n) ? n : 0;
+}
+
+/** Процент для показа в поле: до 4 знаков после запятой, без лишних нулей. */
+function percentToText(p: number): string {
+    if (!p) return '';
+    return (Math.round(p * 1e4) / 1e4).toLocaleString('ru-RU', { minimumFractionDigits: 0, maximumFractionDigits: 4 });
+}
+
+/**
+ * Два связанных поля: «% перечисления» и «Фактическая сумма». Что ввели последним —
+ * то и считается исходным, второе пересчитывается из него (как «% накрутки ↔ цена»):
+ * ввели процент — получилась сумма; ввели сумму — получился (возможно дробный) процент.
+ */
+function PercentAmountFields({ total, maxPercent, initialPercent, initialAmount, disabled, onChange }: {
+    total: number;
+    maxPercent: number;
+    initialPercent: number;
+    initialAmount?: number;
+    disabled?: boolean;
+    onChange: (v: PercentAmountValue) => void;
+}) {
+    const [source, setSource] = useState<'percent' | 'amount'>(initialAmount ? 'amount' : 'percent');
+    const [percentText, setPercentText] = useState(initialAmount ? '' : percentToText(initialPercent));
+    const [amountText, setAmountText] = useState(initialAmount ? initialAmount.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) : '');
+
+    const typedPercent = percentTextToNumber(percentText);
+    const typedAmount = parseMoneyText(amountText).value;
+
+    const percent = source === 'percent'
+        ? typedPercent
+        : (total > 0 ? Math.round((typedAmount / total) * 100 * 1e10) / 1e10 : 0);
+    const amount = source === 'amount' ? typedAmount : round2((total * typedPercent) / 100);
+
+    const maxAmount = round2((total * maxPercent) / 100);
+    const valid = percent > 0 && percent <= maxPercent + 1e-9 && amount > 0 && amount <= maxAmount + 0.011;
+
+    useEffect(() => {
+        onChange({
+            percent: percent >= 100 - 1e-9 ? 100 : percent,
+            amount: source === 'amount' ? typedAmount : undefined,
+            valid,
+        });
+        // eslint-disable-next-line react-hooks/exhaustive-deps
+    }, [percent, amount, source, valid]);
+
+    const shownPercent = source === 'percent' ? percentText : percentToText(percent);
+    const shownAmount = source === 'amount' ? amountText : (amount ? amount.toLocaleString('ru-RU', { maximumFractionDigits: 2 }) : '');
+    const touched = source === 'percent' ? percentText !== '' : amountText !== '';
+
+    return (
+        <div>
+            <div className="grid grid-cols-[130px_1fr] gap-3">
+                <div>
+                    <label className={labelClass} title="Процент от суммы, который фактически перечислен">% перечисления</label>
+                    <input
+                        type="text"
+                        inputMode="decimal"
+                        value={shownPercent}
+                        disabled={disabled}
+                        onChange={e => { setSource('percent'); setPercentText(sanitizePercentText(e.target.value)); }}
+                        className={inputClass}
+                        placeholder="100"
+                    />
+                </div>
+                <div>
+                    <label className={labelClass} title="Сумма, которая фактически перечислена">Фактическая сумма, ₽</label>
+                    <input
+                        type="text"
+                        inputMode="decimal"
+                        value={shownAmount}
+                        disabled={disabled}
+                        onChange={e => { setSource('amount'); setAmountText(parseMoneyText(e.target.value).text); }}
+                        className={inputClass}
+                        placeholder="0,00"
+                    />
+                </div>
+            </div>
+            {disabled ? null : touched && !valid ? (
+                <p className="text-[10.5px] text-[#9B3F54] mt-1">
+                    Процент должен быть больше 0 и не больше {formatPercentShort(maxPercent)} %, сумма — не больше {formatMoney(maxAmount)} ₽
+                </p>
+            ) : (
+                <p className="text-[10.5px] text-ink-4 mt-1">Введите процент — сумма посчитается сама, или введите сумму — посчитается процент (он может быть дробным).</p>
+            )}
+        </div>
+    );
+}
+
 // ───────────────────────── модалка документа (создание / правка) ─────────────────────────
 
 interface DraftLine { id: string; materialId: string; amount: number }
@@ -180,7 +290,7 @@ export function PaymentDocumentModal({
     const [type, setType] = useState<'income' | 'expense'>(editingDoc?.type || defaultType || 'income');
     const [date, setDate] = useState(editingDoc?.date || todayYMD());
     const [category, setCategory] = useState(editingDoc?.category || '');
-    const [percent, setPercent] = useState<string>('100');
+    const [pa, setPa] = useState<PercentAmountValue>({ percent: 100, valid: true });
     const [lines, setLines] = useState<DraftLine[]>(
         editingDoc && editingDoc.lines.length > 0
             ? editingDoc.lines.map(l => ({ id: l.id, materialId: l.materialId, amount: l.amount }))
@@ -201,12 +311,11 @@ export function PaymentDocumentModal({
         return () => unsub();
     }, []);
 
-    const percentNum = /^\d+$/.test(percent) ? Number(percent) : 0;
     const nameTaken = isDocumentNameTaken(documents, name, editingDoc?.id);
     const usedMaterialIds = lines.map(l => l.materialId).filter(Boolean);
     const hasDuplicateMaterial = new Set(usedMaterialIds).size !== usedMaterialIds.length;
     const linesValid = lines.length > 0 && lines.every(l => l.materialId && l.amount > 0) && !hasDuplicateMaterial;
-    const percentValid = isEditing || (percentNum >= 1 && percentNum <= 100);
+    const percentValid = isEditing || pa.valid;
     const categoryValid = type === 'income' || !!category;
     const canSubmit = !!name.trim() && !nameTaken && !!date && linesValid && percentValid && categoryValid && !isSaving;
     const total = round2(lines.reduce((s, l) => s + (l.amount || 0), 0));
@@ -232,7 +341,7 @@ export function PaymentDocumentModal({
             date,
             category: type === 'expense' ? category : undefined,
             lines: cleanLines,
-            payments: [{ id: crypto.randomUUID(), date, percent: percentNum }],
+            payments: [{ id: crypto.randomUUID(), date, percent: pa.percent, amount: pa.amount }],
             receipts: receipts.length > 0 ? receipts : undefined,
         };
     };
@@ -242,12 +351,12 @@ export function PaymentDocumentModal({
         if (isEditing || !linesValid || !percentValid) return null;
         const tmp: PaymentDocument = {
             id: 'tmp', name: name || 'Документ', type, date, category, lines: lines.map(l => ({ id: l.id, materialId: l.materialId, amount: round2(l.amount) })),
-            payments: [{ id: 'tmp-p', date, percent: percentNum }],
+            payments: [{ id: 'tmp-p', date, percent: pa.percent, amount: pa.amount }],
         };
         const r = reconcileDocumentOperations(tmp, [], labelOf);
         return round2(r.expenses.reduce((s, e) => s + e.amount, 0));
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [isEditing, linesValid, percentValid, lines, percentNum, type, category, date, name]);
+    }, [isEditing, linesValid, percentValid, lines, pa, type, category, date, name]);
 
     // Новые материалы в счёте, где уже были платежи — предупреждаем, что по ним тоже зафиксируются платежи.
     const newLineNotice = useMemo(() => {
@@ -416,27 +525,12 @@ export function PaymentDocumentModal({
                             </div>
 
                             {!isEditing && (
-                                <div>
-                                    <label className={labelClass} title="Процент от суммы, который фактически перечислен">
-                                        % перечисления
-                                    </label>
-                                    <div className="flex items-center gap-3">
-                                        <div className="w-[110px]">
-                                            <input
-                                                type="text"
-                                                inputMode="numeric"
-                                                value={percent}
-                                                onChange={e => setPercent(e.target.value.replace(/\D/g, '').slice(0, 3))}
-                                                className={inputClass}
-                                                placeholder="100"
-                                            />
-                                        </div>
-                                        <p className="text-[11px] text-ink-4 leading-snug flex-1">
-                                            Процент от суммы, который фактически перечислен. В финансовых операциях будут показаны уже перечисленные суммы.
-                                        </p>
-                                    </div>
-                                    {percent !== '' && !percentValid && <p className="text-[10.5px] text-[#9B3F54] mt-1">Укажите целое число от 1 до 100</p>}
-                                </div>
+                                <PercentAmountFields
+                                    total={total}
+                                    maxPercent={100}
+                                    initialPercent={100}
+                                    onChange={setPa}
+                                />
                             )}
 
                             <div>
@@ -483,7 +577,7 @@ export function PaymentDocumentModal({
                                 </div>
                                 {createPreview !== null && (
                                     <p className="text-[11.5px] text-ink-3 mt-2">
-                                        В финансовых операциях будет зафиксировано сейчас ({percentNum} %): <span className="font-semibold text-ink">{formatMoney(createPreview)} ₽</span>
+                                        В финансовых операциях будет зафиксировано сейчас ({formatPercentShort(pa.percent)} %): <span className="font-semibold text-ink">{formatMoney(createPreview)} ₽</span>
                                     </p>
                                 )}
                                 {newLineNotice && (
@@ -603,30 +697,29 @@ export function PaymentModal({ doc: document, expenses, editingPayment, labelOf,
     const paidPercent = getPaidPercent(paid, total);
 
     const [date, setDate] = useState(editingPayment?.date || todayYMD());
-    const [percent, setPercent] = useState<string>(String(editingPayment?.percent ?? maxPercent));
+    const [pa, setPa] = useState<PercentAmountValue>({ percent: editingPayment?.percent ?? maxPercent, amount: editingPayment?.amount, valid: true });
     const [isSaving, setIsSaving] = useState(false);
 
-    const percentNum = /^\d+$/.test(percent) ? Number(percent) : 0;
-    const percentValid = percentNum >= 1 && percentNum <= maxPercent;
+    const percentValid = pa.valid && maxPercent > 0;
     const canSubmit = !!date && percentValid && !isSaving;
 
     // Что будет зафиксировано — считаем теми же функциями, что и при сохранении.
     const preview = useMemo(() => {
         if (!percentValid) return [];
-        const payment: PaymentDocumentPayment = { id: editingPayment?.id || 'new-payment', date, percent: percentNum };
+        const payment: PaymentDocumentPayment = { id: editingPayment?.id || 'new-payment', date, percent: pa.percent, amount: pa.amount };
         const payments = editingPayment
             ? document.payments.map(p => (p.id === editingPayment.id ? payment : p))
             : [...document.payments, payment];
         return reconcileDocumentOperations({ ...document, payments }, expenses, labelOf).changes
             .filter(c => c.kind !== 'remove');
         // eslint-disable-next-line react-hooks/exhaustive-deps
-    }, [percentValid, percentNum, date]);
+    }, [percentValid, pa, date]);
 
     const handleSubmit = async () => {
         if (!canSubmit) return;
         setIsSaving(true);
         try {
-            await onSave({ id: editingPayment?.id || crypto.randomUUID(), date, percent: percentNum });
+            await onSave({ id: editingPayment?.id || crypto.randomUUID(), date, percent: pa.percent, amount: pa.amount });
         } finally {
             setIsSaving(false);
         }
@@ -658,34 +751,25 @@ export function PaymentModal({ doc: document, expenses, editingPayment, labelOf,
 
                     <div className="rounded-md bg-surface-2 border border-line px-3 py-2.5 text-[12px] text-ink-3 leading-relaxed">
                         По счёту {formatMoney(total)} ₽ оплачено {formatMoney(paid)} ₽ ({formatPercent(paidPercent)}).
-                        {' '}Можно внести ещё до <span className="font-semibold text-ink">{maxPercent} %</span>.
+                        {' '}Можно внести ещё до <span className="font-semibold text-ink">{formatPercentShort(maxPercent)} %</span> ({formatMoney(round2((total * maxPercent) / 100))} ₽).
                     </div>
 
-                    <div className="grid grid-cols-[130px_1fr] gap-3">
-                        <div>
-                            <label className={labelClass}>Дата платежа</label>
-                            <DatePicker value={date} onChange={setDate} variant="compact" className="[&_input]:h-9" />
-                        </div>
-                        <div>
-                            <label className={labelClass} title="Процент от исходных сумм по счёту">{isEditing ? '% платежа' : '% доплаты'}</label>
-                            <input
-                                type="text"
-                                inputMode="numeric"
-                                value={percent}
-                                onChange={e => setPercent(e.target.value.replace(/\D/g, '').slice(0, 3))}
-                                className={inputClass}
-                                disabled={maxPercent <= 0}
-                                placeholder={String(maxPercent)}
-                            />
-                            {maxPercent <= 0 ? (
-                                <p className="text-[10.5px] text-[#9B3F54] mt-1">Счёт оплачен полностью — вносить больше нечего</p>
-                            ) : percent !== '' && !percentValid ? (
-                                <p className="text-[10.5px] text-[#9B3F54] mt-1">Укажите целое число от 1 до {maxPercent}</p>
-                            ) : (
-                                <p className="text-[10.5px] text-ink-4 mt-1">Целое число от 1 до {maxPercent}</p>
-                            )}
-                        </div>
+                    <div className="w-[150px]">
+                        <label className={labelClass}>Дата платежа</label>
+                        <DatePicker value={date} onChange={setDate} variant="compact" className="[&_input]:h-9" />
                     </div>
+
+                    {maxPercent <= 0 ? (
+                        <p className="text-[11.5px] text-[#9B3F54]">Счёт оплачен полностью — вносить больше нечего</p>
+                    ) : (
+                        <PercentAmountFields
+                            total={total}
+                            maxPercent={maxPercent}
+                            initialPercent={editingPayment?.percent ?? maxPercent}
+                            initialAmount={editingPayment?.amount}
+                            onChange={setPa}
+                        />
+                    )}
 
                     {preview.length > 0 && (
                         <div>
