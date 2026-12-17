@@ -544,6 +544,79 @@ function findPhotoCellWidthEmu(rowXml: string, markerIndex: number): number | nu
     return null;
 }
 
+/** Определяет формат картинки по первым байтам файла (а не по заголовку Content-Type от
+ * Диска — он бывает неточным, например "application/octet-stream" для WEBP). */
+function sniffImageMime(bytes: ArrayBuffer): string {
+    const v = new Uint8Array(bytes.slice(0, 12));
+    if (v[0] === 0x89 && v[1] === 0x50 && v[2] === 0x4e && v[3] === 0x47) return 'image/png';
+    if (v[0] === 0xff && v[1] === 0xd8) return 'image/jpeg';
+    if (v[0] === 0x47 && v[1] === 0x49 && v[2] === 0x46) return 'image/gif';
+    // RIFF....WEBP
+    if (v[0] === 0x52 && v[1] === 0x49 && v[2] === 0x46 && v[3] === 0x46 && v[8] === 0x57 && v[9] === 0x45 && v[10] === 0x42 && v[11] === 0x50) return 'image/webp';
+    return '';
+}
+
+/**
+ * Готовит картинку для вставки в docx. Word и Google Документы не умеют WEBP (и другие
+ * "нестандартные" форматы) — вместо картинки показывают значок "не удалось загрузить",
+ * поэтому такие файлы перекодируем в браузере (canvas) в JPEG (или PNG — см. asPng).
+ * Дополнительно, если задан maxSide, слишком большие картинки уменьшаем (фото 2500 px
+ * в документе не нужны, а размер файла КП растёт в разы). PNG/JPEG нужного размера не
+ * трогаем — отдаём как есть.
+ * Если перекодировать не удалось (старый браузер и т.п.) — отдаём исходные байты,
+ * как и раньше.
+ */
+async function prepareImageForDocx(
+    bytes: ArrayBuffer,
+    headerMime: string,
+    opts: { maxSide?: number; asPng?: boolean } = {}
+): Promise<{ bytes: ArrayBuffer; mime: string; width?: number; height?: number }> {
+    const mime = sniffImageMime(bytes) || headerMime || 'image/png';
+    const isPng = mime.includes('png');
+    const isJpeg = mime.includes('jpeg') || mime.includes('jpg');
+    const isGif = mime.includes('gif');
+    const needsConvert = !(isPng || isJpeg || isGif);
+
+    let width: number | undefined;
+    let height: number | undefined;
+    if (!needsConvert) {
+        const d = getImageDimensions(bytes, mime);
+        if (d) { width = d.width; height = d.height; }
+        const tooBig = !!opts.maxSide && !!d && Math.max(d.width, d.height) > opts.maxSide && !isGif;
+        if (!tooBig) return { bytes, mime, width, height };
+    }
+
+    try {
+        const bitmap = await createImageBitmap(new Blob([bytes], { type: mime }));
+        let w = bitmap.width;
+        let h = bitmap.height;
+        if (opts.maxSide && Math.max(w, h) > opts.maxSide) {
+            const k = opts.maxSide / Math.max(w, h);
+            w = Math.max(1, Math.round(w * k));
+            h = Math.max(1, Math.round(h * k));
+        }
+        const canvas = document.createElement('canvas');
+        canvas.width = w;
+        canvas.height = h;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('canvas недоступен');
+        const outPng = !!opts.asPng || (isPng && !needsConvert);
+        if (!outPng) {
+            ctx.fillStyle = '#ffffff'; // у JPEG нет прозрачности — подложка белая
+            ctx.fillRect(0, 0, w, h);
+        }
+        ctx.drawImage(bitmap, 0, 0, w, h);
+        bitmap.close?.();
+        const outMime = outPng ? 'image/png' : 'image/jpeg';
+        const blob: Blob | null = await new Promise(resolve => canvas.toBlob(resolve, outMime, 0.88));
+        if (!blob) throw new Error('не удалось закодировать картинку');
+        return { bytes: await blob.arrayBuffer(), mime: outMime, width: w, height: h };
+    } catch (error) {
+        console.error('Не удалось перекодировать картинку для КП, вставляем как есть:', error);
+        return { bytes, mime, width, height };
+    }
+}
+
 function extFromMime(mime: string): string {
     if (mime.includes('jpeg') || mime.includes('jpg')) return 'jpg';
     if (mime.includes('gif')) return 'gif';
@@ -576,10 +649,15 @@ async function embedPhoto(rowXml: string, driveFileId: string | undefined, acces
 
     let bytes: ArrayBuffer;
     let ext: string;
+    let photoDims: { width: number; height: number } | null = null;
     try {
         const result = await fetchDriveFileBytes(driveFileId, accessToken);
-        bytes = result.bytes;
-        ext = extFromMime(result.mime);
+        // WEBP и прочие форматы, которые Word не показывает, перекодируются в JPEG;
+        // слишком большие фото (2500 px) уменьшаются до 1600 px по длинной стороне.
+        const prepared = await prepareImageForDocx(result.bytes, result.mime, { maxSide: 1600 });
+        bytes = prepared.bytes;
+        ext = extFromMime(prepared.mime);
+        photoDims = prepared.width && prepared.height ? { width: prepared.width, height: prepared.height } : null;
     } catch (error) {
         console.error('Не удалось скачать фото материала с Google Диска, оставляем ячейку пустой (проверьте, расшарен ли файл):', error);
         return rowXml.replace(targetParagraph, '');
@@ -615,7 +693,7 @@ async function embedPhoto(rowXml: string, driveFileId: string | undefined, acces
     // под содержимое) — только ограничиваем разумным потолком, чтобы случайно очень
     // "вытянутое" по вертикали фото не раздуло строку до абсурдных размеров.
     const MAX_H_EMU_CEILING = 1400000;
-    const dims = getImageDimensions(bytes, ext === 'jpg' ? 'image/jpeg' : `image/${ext}`);
+    const dims = photoDims || getImageDimensions(bytes, ext === 'jpg' ? 'image/jpeg' : `image/${ext}`);
     let cx = maxWidthEmu;
     let cy = MAX_H_EMU_CEILING;
     if (dims) {
@@ -702,10 +780,14 @@ async function embedCompanyLogoInPart(
 
     let bytes: ArrayBuffer;
     let ext: string;
+    let logoDims: { width: number; height: number } | null = null;
     try {
         const result = await fetchDriveFileBytes(driveFileId, accessToken);
-        bytes = result.bytes;
-        ext = extFromMime(result.mime);
+        // Логотип: только WEBP и т.п. перекодируем (в PNG — чтобы сохранить прозрачность), без уменьшения.
+        const prepared = await prepareImageForDocx(result.bytes, result.mime, { asPng: true });
+        bytes = prepared.bytes;
+        ext = extFromMime(prepared.mime);
+        logoDims = prepared.width && prepared.height ? { width: prepared.width, height: prepared.height } : null;
     } catch (error) {
         console.error('Не удалось скачать логотип компании с Google Диска, оставляем без логотипа (проверьте, расшарен ли файл):', error);
         return removePlaceholder();
@@ -738,7 +820,7 @@ async function embedCompanyLogoInPart(
     }
 
     // Размер: вписываем в рамку исходного логотипа с сохранением пропорций.
-    const dims = getImageDimensions(bytes, ext === 'jpg' ? 'image/jpeg' : `image/${ext}`);
+    const dims = logoDims || getImageDimensions(bytes, ext === 'jpg' ? 'image/jpeg' : `image/${ext}`);
     let cx = COMPANY_LOGO_BOX_W_EMU;
     let cy = COMPANY_LOGO_BOX_H_EMU;
     if (dims) {
